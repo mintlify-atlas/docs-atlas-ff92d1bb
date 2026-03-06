@@ -9,7 +9,7 @@ Dicer is a foundational infrastructure system for building sharded services. Thi
 
 Dicer consists of three main components:
 
-```
+```text
 ┌─────────────────────────────────────────────────────────┐
 │                    Application Layer                     │
 ├──────────────────────┬──────────────────────────────────┤
@@ -583,7 +583,7 @@ For unplanned failures:
 Dicer continuously adjusts assignments based on reported load:
 
 **Example Scenario**:
-```
+```text
 Initial state:
   Server A: 25,000 load/sec (slices 1, 2, 3)
   Server B: 5,000 load/sec  (slice 4)
@@ -592,13 +592,13 @@ Initial state:
 ```
 
 Load increases:
-```
+```text
 Server A: 32,000 load/sec ← Overloaded!
 Server B: 5,000 load/sec
 ```
 
 Dicer rebalances:
-```
+```text
 Server A: 20,000 load/sec (slices 1, 2)
 Server B: 17,000 load/sec (slices 3, 4) ← Moved slice 3
 ```
