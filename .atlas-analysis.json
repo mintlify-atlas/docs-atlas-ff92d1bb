@@ -1,0 +1,124 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Dicer",
+  "projectDescription": "Auto-sharder infrastructure for building highly available, load-balanced sharded services on Kubernetes",
+  "theme": "aspen",
+  "primaryColor": "#f4f4f4",
+  "lightColor": "#fb3525",
+  "darkColor": "#f49c8c",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "architecture"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/overview",
+              "concepts/targets",
+              "concepts/slices-and-assignments",
+              "concepts/slice-keys"
+            ]
+          },
+          {
+            "group": "Integration Guide",
+            "pages": [
+              "integration/configuration",
+              "integration/server-integration",
+              "integration/client-integration",
+              "integration/kubernetes-setup",
+              "integration/testing"
+            ]
+          },
+          {
+            "group": "Deployment",
+            "pages": [
+              "deployment/production-setup",
+              "deployment/helm-charts",
+              "deployment/demo-environment"
+            ]
+          },
+          {
+            "group": "Operations",
+            "pages": [
+              "operations/monitoring",
+              "operations/troubleshooting",
+              "operations/best-practices"
+            ]
+          },
+          {
+            "group": "Resources",
+            "pages": [
+              "faq",
+              "comparison"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Server API",
+            "pages": [
+              "api/slicelet",
+              "api/slice-key-handle",
+              "api/slicelet-listener"
+            ]
+          },
+          {
+            "group": "Client API",
+            "pages": [
+              "api/clerk",
+              "api/resource-address"
+            ]
+          },
+          {
+            "group": "Core Types",
+            "pages": [
+              "api/target",
+              "api/slice-key",
+              "api/slice"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "api/configuration/target-config",
+              "api/configuration/load-balancing-config",
+              "api/configuration/slicelet-config",
+              "api/configuration/clerk-config"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Zero-downtime rolling updates and auto-scaling",
+    "Automatic crash detection and recovery",
+    "Dynamic load balancing with real-time signals",
+    "Hot key detection and isolation",
+    "Asymmetric key replication for high-load scenarios",
+    "Minimal request-path overhead with local caching"
+  ],
+  "publicApiSurface": [
+    "Slicelet - Server-side library for receiving assignments",
+    "Clerk - Client-side library for routing requests",
+    "Target - Service identifier",
+    "SliceKey - Key representation for sharding",
+    "Slice - Key range assignment",
+    "SliceKeyHandle - Request tracking and load reporting",
+    "SliceKeyFunction - Transform application keys to slice keys",
+    "ResourceAddress - Pod/server address",
+    "SliceletListener - Callback for assignment changes"
+  ]
+}
