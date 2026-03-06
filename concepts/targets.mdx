@@ -1,0 +1,322 @@
+---
+title: "Targets"
+description: "Understanding Target identifiers and how they identify Dicer-sharded services"
+---
+
+## What is a Target?
+
+A **Target** is a string identifier for an application that Dicer will auto-shard. Think of it as the name of your service in the Dicer ecosystem. This identifier is used throughout Dicer for configuration, metrics collection, assignment tracking, and resource management.
+
+```scala
+import com.databricks.dicer.external.Target
+
+// Create a Target for your service
+val myTarget = Target("my-service")
+```
+
+## Target Interface
+
+The `Target` trait provides the core interface for service identification:
+
+```scala
+sealed trait Target {
+  /**
+   * Returns the name of the Dicer-sharded service.
+   */
+  def name: String
+
+  /**
+   * Returns a human-readable and parseable representation
+   * of the target for storage and display.
+   */
+  private[dicer] def toParseableDescription: String
+}
+```
+
+<Note>
+  Targets are **sealed traits** in Scala, meaning all implementations are controlled by Dicer. You create them using factory methods rather than direct instantiation.
+</Note>
+
+## Target Naming Requirements
+
+Target names must follow **RFC 1123 label name** requirements, since they identify Kubernetes resources:
+
+<AccordionGroup>
+  <Accordion title="Length" icon="ruler">
+    Maximum of **63 characters**
+  </Accordion>
+  <Accordion title="Characters" icon="keyboard">
+    Only **lowercase alphanumeric** characters or hyphens (`-`)
+  </Accordion>
+  <Accordion title="Start" icon="arrow-right">
+    Must start with an **alphanumeric character**
+  </Accordion>
+  <Accordion title="End" icon="arrow-left">
+    Must end with an **alphanumeric character**
+  </Accordion>
+</AccordionGroup>
+
+### Valid Examples
+
+```scala
+val valid1 = Target("user-service")          // ✓ Valid
+val valid2 = Target("api-gateway-v2")        // ✓ Valid
+val valid3 = Target("cache123")              // ✓ Valid
+val valid4 = Target("softstore-storelet")    // ✓ Valid (Databricks example)
+```
+
+### Invalid Examples
+
+```scala
+val invalid1 = Target("UserService")         // ✗ Contains uppercase
+val invalid2 = Target("-api-service")        // ✗ Starts with hyphen
+val invalid3 = Target("service-")            // ✗ Ends with hyphen
+val invalid4 = Target("my_service")          // ✗ Contains underscore
+```
+
+<Warning>
+  Dicer validates target names at creation time and will throw an `IllegalArgumentException` if the name doesn't meet RFC 1123 requirements.
+</Warning>
+
+## Target Types
+
+Dicer supports two types of Targets, each designed for different deployment scenarios:
+
+### 1. Kubernetes Targets
+
+The most common target type, used for services running on Kubernetes:
+
+```scala
+// Simple target (assumes same cluster as Dicer backend)
+val target = Target("my-service")
+
+// Target with explicit cluster specification
+val clusterUri = new URI("kubernetes-cluster:prod/us-west/public/cluster-01")
+val targetWithCluster = Target.createKubernetesTarget(
+  cluster = clusterUri,
+  name = "my-service"
+)
+```
+
+#### When to Specify Cluster
+
+You need to specify the cluster URI when:
+- Multiple instances of your service run in different clusters
+- All instances connect to the same Dicer backend
+- The Dicer backend needs to differentiate between instances
+
+```scala
+private[dicer] class KubernetesTarget(
+  private[dicer] val clusterOpt: Option[URI],
+  val name: String
+) extends Target
+```
+
+<Tip>
+  If your service runs in the same cluster as the Dicer backend, you can omit the cluster parameter for simpler configuration.
+</Tip>
+
+### 2. App Targets
+
+Used for services with globally unique App Identifiers:
+
+```scala
+val appTarget = Target.createAppTarget(
+  name = "my-app",
+  instanceId = "prod-us-west-01"
+)
+```
+
+#### App Target Requirements
+
+**Name requirements** (stricter than RFC 1123):
+- Maximum **42 characters**
+- Only lowercase alphanumeric or hyphens
+- Must start with `[a-z]` (letter only)
+- Must end with alphanumeric
+- No consecutive hyphens (`--`)
+
+**Instance ID requirements**:
+- Maximum **63 characters**
+- Only lowercase alphanumeric or hyphens
+- Must start with `[a-z]` (letter only)
+- Must end with alphanumeric
+- No consecutive hyphens (`--`)
+
+```scala
+private[dicer] class AppTarget(
+  val name: String,
+  val instanceId: String
+) extends Target
+```
+
+<Note>
+  Unlike KubernetesTargets, AppTargets don't need cluster information because the `instanceId` is globally unique across all clusters.
+</Note>
+
+## Target Equality and Hashing
+
+Targets implement proper equality and hashing based on their canonical string representation:
+
+```scala
+val target1 = Target("my-service")
+val target2 = Target("my-service")
+val target3 = Target("other-service")
+
+assert(target1 == target2)  // true - same name
+assert(target1 != target3)  // true - different names
+
+// Can be used in collections
+val targetSet = Set(target1, target2, target3)
+assert(targetSet.size == 2)  // target1 and target2 are equal
+
+// Canonical string representation
+println(target1.toString)  // "my-service"
+
+// With cluster
+val clusteredTarget = Target.createKubernetesTarget(
+  new URI("kubernetes-cluster:prod/us-west/cluster-01"),
+  "my-service"
+)
+println(clusteredTarget.toString)
+// "kubernetes-cluster:prod/us-west/cluster-01:my-service"
+```
+
+## Using Targets in Practice
+
+### Server-Side: Creating a Slicelet
+
+```scala
+import com.databricks.dicer.external.{Target, Slicelet, SliceletListener}
+
+class MyServiceServer extends SliceletListener {
+  // Define your service's target
+  private val target = Target("my-service")
+
+  // Create the Slicelet
+  private val slicelet = Slicelet.create(
+    target = target,
+    listener = this
+  )
+
+  override def onSlicesAdded(slices: Set[Slice]): Unit = {
+    logger.info(s"Received new slices for target: ${target.name}")
+    // Initialize state for new slices
+  }
+
+  override def onSlicesRemoved(slices: Set[Slice]): Unit = {
+    logger.info(s"Removing slices for target: ${target.name}")
+    // Clean up state for removed slices
+  }
+}
+```
+
+### Client-Side: Creating a Clerk
+
+```scala
+import com.databricks.dicer.external.{Target, Clerk, SliceKey}
+
+class MyServiceClient {
+  // Use the same target name as your service
+  private val target = Target("my-service")
+
+  // Create the Clerk for routing
+  private val clerk = Clerk.create(target)
+
+  def sendRequest(userId: String): Unit = {
+    val key = SliceKey(userId, hashFunction)
+    val podAddress = clerk.lookup(key)
+    // Send RPC to podAddress
+  }
+}
+```
+
+## Target Configuration
+
+Targets are also used in Dicer configuration files to define service-specific settings:
+
+```yaml
+# Example Dicer configuration (conceptual)
+targets:
+  - name: my-service
+    minReplicas: 2
+    maxReplicas: 10
+    targetLoadPerPod: 1000
+    autoScaling: true
+```
+
+## Metrics and Observability
+
+Dicer automatically tags metrics with target information:
+
+```
+# Prometheus metrics examples
+dicer_slice_count{target="my-service"} 42
+dicer_assignment_version{target="my-service"} 156
+dicer_pod_load{target="my-service",pod="my-service-pod-1"} 856.3
+```
+
+This allows you to monitor and alert on per-target metrics in your observability stack.
+
+## Best Practices
+
+<CardGroup cols={2}>
+  <Card title="Consistent Naming" icon="check">
+    Use the same target name across all instances of your service. Clients and servers must use identical target names.
+  </Card>
+  <Card title="Descriptive Names" icon="tag">
+    Choose names that clearly identify the service, like `user-cache` or `query-router`.
+  </Card>
+  <Card title="Avoid Versioning" icon="code-branch">
+    Don't include version numbers in target names. Use deployment strategies instead.
+  </Card>
+  <Card title="Single Target" icon="bullseye">
+    One logical service should have one target, even if deployed across multiple clusters.
+  </Card>
+</CardGroup>
+
+## Common Patterns
+
+### Multi-Region Deployment
+
+```scala
+// Option 1: Single target, cluster-aware
+val usWestTarget = Target.createKubernetesTarget(
+  new URI("kubernetes-cluster:prod/us-west/cluster-01"),
+  "my-service"
+)
+
+val usEastTarget = Target.createKubernetesTarget(
+  new URI("kubernetes-cluster:prod/us-east/cluster-01"),
+  "my-service"
+)
+
+// Option 2: Simple target (if each region has its own Dicer backend)
+val simpleTarget = Target("my-service")
+```
+
+### Environment Separation
+
+```scala
+// Different targets for different environments
+val prodTarget = Target("my-service-prod")
+val stagingTarget = Target("my-service-staging")
+val devTarget = Target("my-service-dev")
+```
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Slices & Assignments" icon="layer-group" href="/concepts/slices-and-assignments">
+    Learn how Dicer partitions the key space for your target
+  </Card>
+  <Card title="SliceKeys" icon="key" href="/concepts/slice-keys">
+    Understand how application keys are mapped to the Dicer key space
+  </Card>
+  <Card title="Slicelet API" icon="server" href="/api/slicelet">
+    Integrate Dicer into your service servers
+  </Card>
+  <Card title="Clerk API" icon="paper-plane" href="/api/clerk">
+    Integrate Dicer into your service clients
+  </Card>
+</CardGroup>

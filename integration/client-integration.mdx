@@ -1,0 +1,407 @@
+---
+title: "Client Integration"
+description: "Integrate Clerk into your client application"
+---
+
+## Overview
+
+To send requests through Dicer, your client application instantiates a **Clerk** that:
+- Discovers which server pod owns each key
+- Maintains gRPC/HTTP connections to all server pods
+- Automatically routes requests to the correct pod
+- Handles assignment updates transparently
+
+## Prerequisites
+
+<Check>
+  - Server Slicelets deployed and registered with Dicer
+  - Client application built with Dicer external library
+  - Access to server service DNS name in Kubernetes
+</Check>
+
+## Integration Steps
+
+<Steps>
+  <Step title="Add Clerk dependencies">
+    Add the Dicer external library to your build configuration:
+    
+    ```scala BUILD.bazel
+    scala_library(
+      name = "client",
+      srcs = glob(["*.scala"]),
+      deps = [
+        "//dicer/external:external-scala",
+        # ... other dependencies
+      ],
+    )
+    ```
+  </Step>
+  
+  <Step title="Create client configuration">
+    Extend `ClerkConf` in your client configuration class:
+    
+    ```scala DemoClientConf.scala
+    import com.databricks.conf.trusted.ProjectConf
+    import com.databricks.dicer.external.ClerkConf
+    import com.databricks.rpc.tls.{TLSOptions, TLSOptionsMigration}
+    
+    class DemoClientConf(project: Project.Project, rawConfig: Config)
+        extends ProjectConf(project, rawConfig)
+        with ClerkConf
+        with ServerConf {
+      
+      // Configure TLS if required
+      override def dicerTlsOptions: Option[TLSOptions] = 
+        TLSOptionsMigration.convert(sslArgs)
+    }
+    ```
+  </Step>
+  
+  <Step title="Define stub factory">
+    Create a factory function that builds gRPC stubs for each server:
+    
+    ```scala DemoClientMain.scala
+    import com.databricks.dicer.external.ResourceAddress
+    import io.grpc.{Grpc, InsecureChannelCredentials}
+    
+    val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { 
+      resourceAddress =>
+        val uri = resourceAddress.uri
+        val channelBuilder = Grpc.newChannelBuilderForAddress(
+          uri.getHost,
+          uri.getPort,
+          InsecureChannelCredentials.create()
+        )
+        DemoServiceGrpc.stub(channelBuilder.build())
+    }
+    ```
+    
+    <Note>
+      For TLS connections, use `tlsOptions.channelCredentials()` instead of `InsecureChannelCredentials`.
+    </Note>
+  </Step>
+  
+  <Step title="Create the Clerk">
+    Initialize a Clerk instance with your target and stub factory:
+    
+    ```scala DemoClientMain.scala
+    import com.databricks.dicer.external.{Clerk, Target}
+    
+    val conf = new DemoClientConf(Project.DemoClient, rawConfig)
+    val target = Target("demo-cache-app")
+    
+    // Get server hostname from environment
+    val sliceletHostName = sys.env.getOrElse("SLICELET_HOST",
+      throw new IllegalStateException("SLICELET_HOST must be set")
+    )
+    
+    // Create Clerk
+    val clerk: Clerk[DemoServiceGrpc.DemoServiceStub] = 
+      Clerk.create(conf, target, sliceletHostName, stubFactory)
+    ```
+  </Step>
+  
+  <Step title="Wait for Clerk to be ready">
+    Before sending requests, wait for the Clerk to receive initial assignments:
+    
+    ```scala
+    logger.info("Waiting for Clerk to be ready...")
+    Await.result(clerk.ready, 60.seconds)
+    logger.info("Clerk is ready")
+    ```
+  </Step>
+  
+  <Step title="Route requests through Clerk">
+    Use `getStubForKey()` to get the correct server stub for each key:
+    
+    ```scala
+    import com.databricks.dicer.external.SliceKey
+    
+    val key: Int = 42
+    val sliceKey: SliceKey = toSliceKey(key)
+    
+    clerk.getStubForKey(sliceKey) match {
+      case Some(stub) =>
+        // Send request to the correct server
+        val request = GetValueRequestP(key = Some(key))
+        val response = Await.result(stub.getValue(request), 5.seconds)
+        logger.info(s"Got value: ${response.value}")
+        
+      case None =>
+        logger.error(s"No server assigned to key $key")
+        // Handle unassigned key (retry, fail, etc.)
+    }
+    ```
+  </Step>
+</Steps>
+
+## TLS Configuration
+
+When servers use TLS with certificate-based authentication, configure secure channels:
+
+```scala
+val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { resourceAddress =>
+  val uri = resourceAddress.uri
+  
+  conf.dicerTlsOptions match {
+    case Some(tlsOptions) =>
+      // Use TLS with server certificate validation
+      Grpc
+        .newChannelBuilderForAddress(
+          uri.getHost,
+          uri.getPort,
+          tlsOptions.channelCredentials()
+        )
+        // Override authority for certificate validation
+        // Server certs have DNS SANs, but Slicelets register with IP addresses
+        .overrideAuthority("demo-server.demo-server.svc.cluster.local")
+    
+    case None =>
+      // Plaintext connection
+      Grpc.newChannelBuilderForAddress(
+        uri.getHost,
+        uri.getPort,
+        InsecureChannelCredentials.create()
+      )
+  }
+}.let(builder => DemoServiceGrpc.stub(builder.build()))
+```
+
+<Warning>
+  When using `overrideAuthority()`, ensure the override matches the DNS Subject Alternative Name (SAN) in your server certificates.
+</Warning>
+
+## SliceKey Creation
+
+Use the same hash function as your servers:
+
+```scala
+import com.databricks.dicer.external.SliceKey
+import com.google.common.hash.Hashing
+
+object KeyUtils {
+  def toSliceKey(key: Int): SliceKey = {
+    val keyBytes = java.nio.ByteBuffer.allocate(4).putInt(key).array()
+    val hash = Hashing.murmur3_128().hashBytes(keyBytes).asBytes()
+    SliceKey(hash)
+  }
+  
+  def toSliceKey(key: String): SliceKey = {
+    val hash = Hashing.murmur3_128()
+      .hashString(key, java.nio.charset.StandardCharsets.UTF_8)
+      .asBytes()
+    SliceKey(hash)
+  }
+}
+```
+
+<Tip>
+  Keep the SliceKey creation logic in a shared library used by both clients and servers to ensure consistency.
+</Tip>
+
+## Error Handling
+
+### No Stub Available
+
+Handle cases where no server is assigned to a key:
+
+```scala
+clerk.getStubForKey(sliceKey) match {
+  case Some(stub) =>
+    // Normal case: send request
+    stub.getValue(request)
+    
+  case None =>
+    // Key not assigned (cluster scaling, network issues, etc.)
+    logger.error(s"No server for key $key")
+    
+    // Option 1: Retry after delay
+    Thread.sleep(100)
+    // retry logic...
+    
+    // Option 2: Fail fast
+    throw new StatusException(
+      Status.UNAVAILABLE.withDescription("Service temporarily unavailable")
+    )
+}
+```
+
+### Request Failures
+
+```scala
+try {
+  val response = Await.result(stub.getValue(request), 5.seconds)
+  response
+} catch {
+  case e: StatusException if e.getStatus.getCode == Status.Code.UNAVAILABLE =>
+    // Server may have gone down, Clerk will update assignments
+    logger.warn(s"Server unavailable for key $key, retrying...")
+    // Retry logic...
+    
+  case e: TimeoutException =>
+    logger.error(s"Request timeout for key $key")
+    // Handle timeout...
+}
+```
+
+## High-Availability Pattern
+
+For critical applications, implement retries with exponential backoff:
+
+```scala
+import scala.util.{Try, Success, Failure}
+import scala.concurrent.duration._
+
+def sendWithRetry[T](
+    sliceKey: SliceKey,
+    operation: DemoServiceStub => Future[T],
+    maxRetries: Int = 3
+): Try[T] = {
+  var attempt = 0
+  var lastError: Throwable = null
+  
+  while (attempt < maxRetries) {
+    clerk.getStubForKey(sliceKey) match {
+      case Some(stub) =>
+        try {
+          val result = Await.result(operation(stub), 5.seconds)
+          return Success(result)
+        } catch {
+          case e: Exception =>
+            lastError = e
+            val backoffMs = Math.pow(2, attempt).toLong * 100
+            Thread.sleep(backoffMs)
+        }
+      case None =>
+        Thread.sleep(100)  // Wait for assignment
+    }
+    attempt += 1
+  }
+  
+  Failure(lastError)
+}
+
+// Usage
+val key = 42
+val sliceKey = toSliceKey(key)
+sendWithRetry(sliceKey, _.getValue(GetValueRequestP(key = Some(key)))) match {
+  case Success(response) => logger.info(s"Got value: ${response.value}")
+  case Failure(e) => logger.error(s"Failed after retries: ${e.getMessage}")
+}
+```
+
+## Complete Example
+
+The demo client provides a complete integration example:
+
+```scala dicer/demo/src/client/DemoClientMain.scala
+package com.databricks.dicer.demo.client
+
+import com.databricks.dicer.external.{Clerk, Target, SliceKey}
+import io.grpc.{Grpc, InsecureChannelCredentials}
+
+object DemoClientMain extends DatabricksMain(Project.DemoClient) {
+  private val NUM_KEYS: Int = 10000
+  
+  override def wrappedMain(args: Array[String]): Unit = {
+    val conf = new DemoClientConf(Project.DemoClient, rawConfig)
+    val target = Target("demo-cache-app")
+    
+    // Get Slicelet hostname from environment
+    val sliceletHostName = sys.env.getOrElse("SLICELET_HOST",
+      throw new IllegalStateException("SLICELET_HOST must be set")
+    )
+    
+    // Create stub factory
+    val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { 
+      resourceAddress =>
+        val uri = resourceAddress.uri
+        val channelBuilder = Grpc.newChannelBuilderForAddress(
+          uri.getHost,
+          uri.getPort,
+          InsecureChannelCredentials.create()
+        )
+        DemoServiceGrpc.stub(channelBuilder.build())
+    }
+    
+    // Create Clerk
+    val clerk = Clerk.create(conf, target, sliceletHostName, stubFactory)
+    
+    // Wait for Clerk to be ready
+    logger.info("Waiting for Clerk to be ready...")
+    Await.result(clerk.ready, 60.seconds)
+    logger.info("Clerk is ready, starting request loop")
+    
+    val random = new Random()
+    var requestCounter = 0L
+    
+    // Continuous request loop
+    while (true) {
+      requestCounter += 1
+      val key = random.nextInt(NUM_KEYS)
+      val sliceKey = DemoCommon.toSliceKey(key)
+      
+      clerk.getStubForKey(sliceKey) match {
+        case Some(stub) =>
+          try {
+            val request = GetValueRequestP(key = Some(key))
+            val response = Await.result(stub.getValue(request), 5.seconds)
+            logger.info(s"Request #$requestCounter: Key=$key, Value=${response.value}")
+          } catch {
+            case e: Exception =>
+              logger.error(s"Request #$requestCounter failed: ${e.getMessage}")
+          }
+          
+        case None =>
+          logger.error(s"Request #$requestCounter: No server for key $key")
+      }
+      
+      Thread.sleep(10)  // Rate limiting
+    }
+  }
+}
+```
+
+## Kubernetes Configuration
+
+Set the `SLICELET_HOST` environment variable to your server service name:
+
+```yaml
+env:
+- name: SLICELET_HOST
+  value: "demo-server.demo-server.svc.cluster.local"
+```
+
+See [Kubernetes Setup](/integration/kubernetes-setup) for complete configuration details.
+
+## Performance Considerations
+
+### Connection Pooling
+
+The Clerk maintains a connection pool to all server pods. Configure channel settings for your workload:
+
+```scala
+val channelBuilder = Grpc
+  .newChannelBuilderForAddress(uri.getHost, uri.getPort, credentials)
+  .maxInboundMessageSize(10 * 1024 * 1024)  // 10 MB
+  .keepAliveTime(30, TimeUnit.SECONDS)
+  .keepAliveTimeout(10, TimeUnit.SECONDS)
+```
+
+### Assignment Update Latency
+
+Clerk receives assignment updates asynchronously. During updates:
+- Requests may temporarily fail with `UNAVAILABLE`
+- Implement retries to handle transient errors
+- Monitor assignment generation numbers for debugging
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Testing Integration" icon="flask" href="/integration/testing">
+    Test your Dicer integration locally and in staging
+  </Card>
+  <Card title="Kubernetes Setup" icon="dharmachakra" href="/integration/kubernetes-setup">
+    Configure Kubernetes environment variables
+  </Card>
+</CardGroup>

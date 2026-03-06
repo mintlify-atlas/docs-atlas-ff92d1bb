@@ -1,0 +1,251 @@
+---
+title: "Target Configuration"
+description: "Configure a Dicer target for your sharded service"
+---
+
+## Overview
+
+Before using Dicer, you must define a **Target Configuration** that tells Dicer how to load balance your service. This configuration specifies load balancing parameters, replication settings, and ownership information.
+
+## Configuration File Structure
+
+Target configurations are stored as `.textproto` files in the `dicer/external/config/` directory, organized by environment:
+
+```
+dicer/external/config/
+├── dev/
+│   └── your-service.textproto
+├── staging/
+│   └── your-service.textproto
+└── prod/
+    └── your-service.textproto
+```
+
+The file name must match your Target name (defined in your code) with a `.textproto` extension.
+
+## Basic Configuration
+
+Every target configuration file must start with this header:
+
+```protobuf
+# proto-file: dicer/external/proto/target.proto
+# proto-message: TargetConfigP
+```
+
+### Minimal Example
+
+Here's a minimal configuration from the demo application:
+
+```protobuf dicer/external/config/dev/demo-cache-app.textproto
+# proto-file: dicer/external/proto/target.proto
+# proto-message: TargetConfigP
+
+owner_team_name: "demo-team"
+
+default_config {
+  primary_rate_metric_config {
+    # Maximum load per pod (e.g., queries per second)
+    max_load_hint: 50000
+    
+    # Optional: adjust load balancing sensitivity
+    imbalance_tolerance_hint: TIGHT
+  }
+}
+```
+
+## Configuration Fields
+
+### Required Fields
+
+<ParamField path="owner_team_name" type="string" required>
+  The name of the team owning this target. Must match a team name defined in your organization's team registry. Used for incident notifications.
+</ParamField>
+
+<ParamField path="default_config" type="TargetConfigFieldsP" required>
+  The default configuration applied to all Kubernetes clusters unless overridden.
+</ParamField>
+
+### Load Balancing Configuration
+
+The `primary_rate_metric_config` defines how Dicer balances load:
+
+<ParamField path="max_load_hint" type="double" required>
+  The maximum load a single pod can handle. Dicer uses this to understand the scale of load measurements.
+  
+  **Example:** If your pod can handle 1000 QPS, set this to `1000.0`.
+  
+  <Note>
+    This is a "hint" because Dicer cannot always prevent overload (e.g., if total offered load exceeds cluster capacity).
+  </Note>
+</ParamField>
+
+<ParamField path="imbalance_tolerance_hint" type="ImbalanceToleranceHintP" default="DEFAULT">
+  Controls how aggressively Dicer rebalances load. Options:
+  
+  - `DEFAULT` - Rebalance when imbalance exceeds ~10% (recommended for most applications)
+  - `TIGHT` - Rebalance when imbalance exceeds ~2.5% (for high-utilization services)
+  - `LOOSE` - Rebalance when imbalance exceeds ~40% (when key movement is expensive)
+  
+  <Warning>
+    Start with `DEFAULT` and adjust based on production metrics. `TIGHT` causes more frequent key movement.
+  </Warning>
+</ParamField>
+
+<ParamField path="uniform_load_reservation_hint" type="ReservationHintP" default="NO_RESERVATION">
+  Reserve capacity for future load that's uniformly distributed in the key space.
+  
+  - `NO_RESERVATION` - Minimal 1% reservation (recommended)
+  - `SMALL_RESERVATION` - Reserve 10% of max load per pod
+  - `MEDIUM_RESERVATION` - Reserve 20% of max load per pod
+  - `LARGE_RESERVATION` - Reserve 40% of max load per pod
+  
+  <Warning>
+    Only use reservations when future load is unpredictable and uniform. Requires significant over-provisioning.
+  </Warning>
+</ParamField>
+
+## Key Replication
+
+By default, each key is assigned to a single pod. For high-availability or hot-key scenarios, configure replication:
+
+```protobuf
+default_config {
+  primary_rate_metric_config {
+    max_load_hint: 50000
+  }
+  
+  key_replication_config {
+    min_replicas: 2  # Each key assigned to at least 2 pods
+    max_replicas: 4  # Hot keys can be replicated up to 4 times
+  }
+}
+```
+
+<ParamField path="min_replicas" type="int32" default="1">
+  Minimum number of pods assigned to each key. Increases availability but requires coordination between replicas.
+</ParamField>
+
+<ParamField path="max_replicas" type="int32" default="1">
+  Maximum replicas for hot keys. Dicer will replicate keys exceeding single-pod capacity.
+</ParamField>
+
+## Environment-Specific Overrides
+
+Use overrides to apply different configurations to specific Kubernetes clusters:
+
+```protobuf
+default_config {
+  primary_rate_metric_config {
+    max_load_hint: 50000
+    imbalance_tolerance_hint: DEFAULT
+  }
+}
+
+overrides {
+  override_scopes {
+    kubernetes_cluster_uri: "kubernetes-cluster:prod/aws/us-west-2/eks/cluster-1"
+  }
+  override_config {
+    primary_rate_metric_config {
+      max_load_hint: 100000  # Production pods have 2x capacity
+      imbalance_tolerance_hint: TIGHT
+    }
+  }
+}
+```
+
+<Note>
+  Overrides use protobuf `mergeFrom` semantics: singular fields are replaced, repeated fields are concatenated.
+</Note>
+
+## Testing Your Configuration
+
+<Steps>
+  <Step title="Validate syntax">
+    Ensure your `.textproto` file follows proper protobuf text format syntax.
+  </Step>
+  
+  <Step title="Test in dev environment">
+    Deploy your service with the dev configuration and verify Dicer accepts it:
+    
+    ```bash
+    # Check Dicer logs for configuration errors
+    kubectl logs -n dicer-assigner deployment/dicer-assigner
+    ```
+  </Step>
+  
+  <Step title="Monitor load balancing">
+    Use Dicer metrics to verify load is balanced according to your configuration:
+    
+    - Check pod load distribution
+    - Verify assignment changes occur at expected frequency
+    - Monitor key movement rates
+  </Step>
+</Steps>
+
+## Common Patterns
+
+### High-Throughput Cache
+
+```protobuf
+default_config {
+  primary_rate_metric_config {
+    max_load_hint: 100000  # 100k QPS per pod
+    imbalance_tolerance_hint: TIGHT  # Keep load balanced
+  }
+}
+```
+
+### Low-Volume Stateful Service
+
+```protobuf
+default_config {
+  primary_rate_metric_config {
+    max_load_hint: 1000  # 1k QPS per pod
+    imbalance_tolerance_hint: LOOSE  # Minimize key movement
+  }
+}
+```
+
+### Multi-Region Deployment
+
+```protobuf
+default_config {
+  primary_rate_metric_config {
+    max_load_hint: 50000
+  }
+}
+
+overrides {
+  override_scopes {
+    kubernetes_cluster_uri: "kubernetes-cluster:prod/aws/us-east-1/eks/cluster-1"
+  }
+  override_config {
+    primary_rate_metric_config {
+      max_load_hint: 75000  # Higher capacity in us-east-1
+    }
+  }
+}
+
+overrides {
+  override_scopes {
+    kubernetes_cluster_uri: "kubernetes-cluster:prod/aws/eu-west-1/eks/cluster-1"
+  }
+  override_config {
+    primary_rate_metric_config {
+      max_load_hint: 40000  # Lower capacity in EU
+    }
+  }
+}
+```
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Server Integration" icon="server" href="/integration/server-integration">
+    Integrate Slicelet into your server application
+  </Card>
+  <Card title="Client Integration" icon="laptop-code" href="/integration/client-integration">
+    Integrate Clerk into your client application
+  </Card>
+</CardGroup>

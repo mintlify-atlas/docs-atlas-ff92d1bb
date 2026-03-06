@@ -1,0 +1,142 @@
+---
+title: "Introduction"
+description: "Auto-sharder infrastructure for building highly available, load-balanced sharded services on Kubernetes"
+---
+
+<img
+  className="block"
+  src="https://media.brand.dev/5c6e27c0-64fe-4e45-91ea-ac3f2a896f93.png"
+  alt="Dicer Hero"
+  width="600"
+/>
+
+## What is Dicer?
+
+Dicer is a foundational infrastructure system for building sharded services. By colocating in-memory state with the computation that operates on it, Dicer enables applications to achieve **low latency**, **high availability**, and **cost efficiency** at scale.
+
+Dicer powers critical production workloads at Databricks and has driven substantial reliability and performance improvements:
+
+- **Unity Catalog**: Reduced database load by more than 10x with Dicer-powered in-memory caching
+- **SQL Query Orchestration**: Improved availability by 2 nines with zero-downtime rolling updates
+- **Softstore Cache**: Achieved seamless state transfer during rolling restarts with negligible cache hit rate impact
+
+## Why Dicer?
+
+Traditional stateless architectures with remote caches introduce several inefficiencies:
+
+<CardGroup cols={2}>
+  <Card title="Network Latency" icon="network-wired">
+    Every request pays the tax of network hops to the caching layer
+  </Card>
+  <Card title="CPU Overhead" icon="microchip">
+    Significant cycles wasted on serialization/deserialization
+  </Card>
+  <Card title="Overread Problem" icon="database">
+    Services fetch entire objects but only use a small fraction of the data
+  </Card>
+  <Card title="Coordination Complexity" icon="shuffle">
+    Manual sharding requires complex coordination and is fragile during failures
+  </Card>
+</CardGroup>
+
+Dicer solves these problems by **automatically sharding your service** and keeping data co-located with the code that uses it.
+
+## Key Features
+
+<CardGroup cols={2}>
+  <Card title="Zero Downtime" icon="arrows-rotate">
+    Moves slices away from pods ahead of shutdown for seamless rolling updates and auto-scaling
+  </Card>
+  <Card title="Crash Detection" icon="heart-pulse">
+    Automatically detects unresponsive pods and reassigns slices to maintain availability
+  </Card>
+  <Card title="Load Balancing" icon="scale-balanced">
+    Dynamically adjusts assignments based on real-time load signals to keep pods within tolerable limits
+  </Card>
+  <Card title="Hot Key Handling" icon="fire">
+    Identifies hot keys in real-time and isolates them onto dedicated pods or replicates across multiple pods
+  </Card>
+  <Card title="Churn Sensitivity" icon="gauge">
+    Minimizes key movement to reduce disruption while achieving load balance goals
+  </Card>
+  <Card title="Fast Lookups" icon="bolt">
+    Caches assignments locally for sub-microsecond lookups on the critical path
+  </Card>
+</CardGroup>
+
+## Use Cases
+
+Dicer is ideal for a wide range of distributed systems scenarios:
+
+1. **Caching & Serving** - Cache database state in local memory with low latency
+2. **In-Memory Systems** - Build remote caches, quota services, and session stores
+3. **Rendezvous** - Connect publishers and subscribers efficiently
+4. **Batching** - Aggregate requests for high-throughput data ingestion
+5. **Stream Aggregation** - Summarize streaming data in real-time
+6. **Background Work** - Distribute regular tasks among workers
+7. **Soft Leadership** - Implement highly available controller services
+8. **Session Sharding** - Shard user sessions for LLM KV cache reuse
+
+## Architecture Overview
+
+<Frame>
+  <img src="https://raw.githubusercontent.com/databricks/dicer/main/docs/images/dicer-overview.png" alt="Dicer Architecture" />
+</Frame>
+
+Dicer consists of three main components:
+
+- **Assigner**: Control plane service that generates and distributes assignments
+- **Slicelet**: Server-side library that receives assignments and reports load
+- **Clerk**: Client-side library that routes requests to the correct server
+
+## Getting Started
+
+<CardGroup cols={2}>
+  <Card
+    title="Quickstart"
+    icon="rocket"
+    href="/quickstart"
+  >
+    Get up and running with Dicer in minutes
+  </Card>
+  <Card
+    title="Architecture"
+    icon="sitemap"
+    href="/architecture"
+  >
+    Understand how Dicer works
+  </Card>
+  <Card
+    title="Core Concepts"
+    icon="book-open"
+    href="/concepts/overview"
+  >
+    Learn about slices, targets, and assignments
+  </Card>
+  <Card
+    title="API Reference"
+    icon="code"
+    href="/api/slicelet"
+  >
+    Explore the API documentation
+  </Card>
+</CardGroup>
+
+## Community & Support
+
+<CardGroup cols={2}>
+  <Card
+    title="GitHub Repository"
+    icon="github"
+    href="https://github.com/databricks/dicer"
+  >
+    View source code and contribute
+  </Card>
+  <Card
+    title="Discussion Forum"
+    icon="comments"
+    href="https://groups.google.com/a/databricks.com/g/dicer-discuss"
+  >
+    Ask questions and share feedback
+  </Card>
+</CardGroup>

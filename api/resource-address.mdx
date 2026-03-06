@@ -1,0 +1,265 @@
+---
+title: ResourceAddress
+description: A routable address for a resource within a Dicer-managed target
+---
+
+The `ResourceAddress` class represents a routable address for a resource within a target that is sharded by Dicer. A target may be a Kubernetes StatefulSet, and the resource is always a Kubernetes pod at present.
+
+<Info>
+In the future, support might be extended to targets that span multiple clusters, in which case the addressed resource might still be a pod or something else.
+</Info>
+
+## Overview
+
+A `ResourceAddress` encapsulates a URI that can be used to route messages to a specific resource (typically a pod) in your cluster. This is the type that your stub factory function receives when creating client stubs.
+
+## Properties
+
+<ResponseField name="uri" type="URI" required>
+  The address for the resource, used to route messages to it.
+  
+  **Requirement:** Must be non-empty. The constructor will throw an exception if the URI is empty.
+</ResponseField>
+
+## Creating ResourceAddress
+
+`ResourceAddress` instances are created internally by Dicer and passed to your stub factory. You typically don't create them directly.
+
+```scala
+// ResourceAddress is passed to your stub factory
+val stubFactory: ResourceAddress => MyServiceStub = { resourceAddress =>
+  // Access the URI
+  val uri = resourceAddress.uri
+  
+  // Use URI components to create a connection
+  val host = uri.getHost  // e.g., "10.244.0.9"
+  val port = uri.getPort  // e.g., 8080
+  
+  // Create and return your stub
+  createStub(host, port)
+}
+```
+
+## Using ResourceAddress in Stub Factories
+
+### Basic Example
+
+The most common use case is extracting host and port information to create a gRPC channel:
+
+```scala
+import io.grpc.{Grpc, InsecureChannelCredentials, ManagedChannelBuilder}
+import com.databricks.dicer.external.ResourceAddress
+
+val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { resourceAddress =>
+  val uri = resourceAddress.uri
+  
+  // Create a gRPC channel using the URI's host and port
+  val channelBuilder = Grpc.newChannelBuilderForAddress(
+    uri.getHost,
+    uri.getPort,
+    InsecureChannelCredentials.create()
+  )
+  
+  // Create and return the stub
+  DemoServiceGrpc.stub(channelBuilder.build())
+}
+```
+
+### TLS Example
+
+When using TLS, you may need to override the authority for certificate validation:
+
+```scala
+import io.grpc.Grpc
+import com.databricks.dicer.external.ResourceAddress
+import com.databricks.rpc.tls.TLSOptions
+
+def createStubFactory(tlsOptions: TLSOptions): ResourceAddress => DemoServiceGrpc.DemoServiceStub = {
+  resourceAddress =>
+    val uri = resourceAddress.uri
+    
+    // Slicelets register using pod IP addresses (e.g., https://10.244.0.9:8080)
+    // but server certificates contain DNS SANs (e.g., demo-server.demo-server.svc.cluster.local)
+    // overrideAuthority() tells gRPC to verify against the DNS name instead of the IP
+    val channelBuilder = Grpc
+      .newChannelBuilderForAddress(
+        uri.getHost,
+        uri.getPort,
+        tlsOptions.channelCredentials()
+      )
+      .overrideAuthority("demo-server.demo-server.svc.cluster.local")
+    
+    DemoServiceGrpc.stub(channelBuilder.build())
+}
+```
+
+### Conditional TLS
+
+Handling both secure and insecure connections:
+
+```scala
+import io.grpc.{Grpc, InsecureChannelCredentials, ManagedChannelBuilder}
+import com.databricks.dicer.external.ResourceAddress
+
+val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { resourceAddress =>
+  val uri = resourceAddress.uri
+  
+  val channelBuilder: ManagedChannelBuilder[_] = conf.dicerTlsOptions match {
+    case Some(tlsOptions) =>
+      Grpc
+        .newChannelBuilderForAddress(uri.getHost, uri.getPort, tlsOptions.channelCredentials())
+        .overrideAuthority("demo-server.demo-server.svc.cluster.local")
+        
+    case None =>
+      Grpc.newChannelBuilderForAddress(
+        uri.getHost,
+        uri.getPort,
+        InsecureChannelCredentials.create()
+      )
+  }
+  
+  DemoServiceGrpc.stub(channelBuilder.build())
+}
+```
+
+## Methods
+
+### toString
+
+Returns the string representation of the URI.
+
+```scala
+def toString: String
+```
+
+```scala
+val address: ResourceAddress = // ... provided by Dicer
+println(s"Routing to: ${address.toString}")
+// Output: Routing to: http://10.244.0.9:8080
+```
+
+### compare
+
+Compares this ResourceAddress with another for ordering.
+
+```scala
+def compare(that: ResourceAddress): Int
+```
+
+<ParamField path="that" type="ResourceAddress" required>
+  The ResourceAddress to compare against
+</ParamField>
+
+<ResponseField name="return" type="Int">
+  - Negative if this address is less than `that`
+  - Zero if addresses are equal
+  - Positive if this address is greater than `that`
+</ResponseField>
+
+`ResourceAddress` implements `Ordered[ResourceAddress]`, so you can use standard comparison operators:
+
+```scala
+val addr1: ResourceAddress = // ...
+val addr2: ResourceAddress = // ...
+
+if (addr1 < addr2) {
+  println("addr1 comes before addr2")
+}
+
+// Sort a collection of addresses
+val addresses: Seq[ResourceAddress] = // ...
+val sorted = addresses.sorted
+```
+
+### equals and hashCode
+
+Two `ResourceAddress` instances are equal if their URIs are equal. The class properly implements `equals` and `hashCode`, making it safe to use in collections.
+
+```scala
+val addr1: ResourceAddress = // ... with URI "http://10.0.0.1:8080"
+val addr2: ResourceAddress = // ... with URI "http://10.0.0.1:8080"
+val addr3: ResourceAddress = // ... with URI "http://10.0.0.2:8080"
+
+assert(addr1 == addr2)  // true - same URI
+assert(addr1 != addr3)  // true - different URI
+
+// Safe to use in Sets and Maps
+val addressSet = Set(addr1, addr2, addr3)
+assert(addressSet.size == 2)  // addr1 and addr2 are deduplicated
+```
+
+## URI Format
+
+The URI typically follows these patterns:
+
+- **HTTP**: `http://10.244.0.9:8080`
+- **HTTPS**: `https://10.244.0.9:8443`
+
+Where:
+- The host is usually a pod IP address in Kubernetes
+- The port matches the service port exposed by the pod
+
+```scala
+val uri = resourceAddress.uri
+
+// Extract components
+val scheme = uri.getScheme     // "http" or "https"
+val host = uri.getHost         // "10.244.0.9"
+val port = uri.getPort         // 8080
+val fullUri = uri.toString     // "http://10.244.0.9:8080"
+```
+
+## Complete Example
+
+Here's a complete example showing how `ResourceAddress` is used in practice:
+
+```scala
+import scala.concurrent.{Await, Future}
+import scala.concurrent.duration._
+import io.grpc.{Grpc, InsecureChannelCredentials}
+import com.databricks.dicer.external.{Clerk, ResourceAddress, SliceKey, Target}
+
+// Define the stub factory that uses ResourceAddress
+val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { resourceAddress =>
+  // Extract URI components
+  val uri = resourceAddress.uri
+  val host = uri.getHost
+  val port = uri.getPort
+  
+  println(s"Creating stub for ${resourceAddress.toString}")
+  
+  // Build gRPC channel
+  val channelBuilder = Grpc.newChannelBuilderForAddress(
+    host,
+    port,
+    InsecureChannelCredentials.create()
+  )
+  
+  // Create and return the stub
+  DemoServiceGrpc.stub(channelBuilder.build())
+}
+
+// Create Clerk with the stub factory
+val clerk: Clerk[DemoServiceGrpc.DemoServiceStub] =
+  Clerk.create(clerkConf, target, sliceletHostName, stubFactory)
+
+// Wait for Clerk to be ready (it will use the stub factory internally)
+Await.result(clerk.ready, 60.seconds)
+
+// Use the clerk - stub factory is called as needed
+val sliceKey = SliceKey("user-123")
+clerk.getStubForKey(sliceKey) match {
+  case Some(stub) =>
+    // This stub was created by your stubFactory from a ResourceAddress
+    val response = stub.getValue(GetValueRequestP(key = Some(123)))
+    
+  case None =>
+    println("No resource available")
+}
+```
+
+## See Also
+
+- [Clerk](/api/clerk) - Uses ResourceAddress in stub factories
+- [SliceKey](/api/slice-key) - The key type used for routing to resources
+- [Target](/api/target) - Defines the target service containing resources

@@ -1,0 +1,288 @@
+---
+title: SliceKeyHandle
+description: Handle for tracking ownership of a key during request processing
+---
+
+## Overview
+
+A `SliceKeyHandle` represents an in-progress operation where the Slicelet tracks ownership of a key. It provides methods to:
+- Check if a key is still assigned to the current server
+- Report load to Dicer for load balancing
+- Access the key associated with the handle
+
+Handles are created via `Slicelet.createHandle()` and must be closed when the operation completes.
+
+<Warning>
+  You MUST call `close()` once the operation is complete (e.g., at the end of the RPC handler). Use `scala.util.Using` or try-finally to ensure proper cleanup.
+</Warning>
+
+## Creating a Handle
+
+Handles are created through the Slicelet:
+
+```scala
+val handle: SliceKeyHandle = slicelet.createHandle(key)
+```
+
+See [Slicelet.createHandle](/api/slicelet#createhandle) for detailed examples.
+
+## Methods
+
+### isAssignedContinuously
+
+Returns whether the key has been continuously assigned to this server since the handle was created.
+
+```scala
+def isAssignedContinuously: Boolean
+```
+
+<ResponseField name="return" type="Boolean">
+  `true` if the key was assigned at handle creation and has not been unassigned since. `false` if the key was unassigned at any point.
+</ResponseField>
+
+#### Behavior
+
+When `true`, it is **very likely** that:
+1. The key was assigned to the current server when the handle was created
+2. The key has not been unassigned at any point afterward
+
+However, this is not guaranteed due to the distributed nature of Dicer. The check is performed locally against the latest assignment known to this Slicelet, and different Slicelets may not learn about changes simultaneously.
+
+#### Example States
+
+```scala
+// Assume this code runs on pod0
+
+// Key is assigned to pod0
+val handle = slicelet.createHandle(key)
+assert(handle.isAssignedContinuously == true)
+
+// Key is still assigned to pod0 in a newer assignment
+assert(handle.isAssignedContinuously == true)
+
+// Key is reassigned to pod1
+assert(handle.isAssignedContinuously == false)
+
+// Key is assigned back to pod0
+assert(handle.isAssignedContinuously == false)  // Still false!
+
+handle.close()
+```
+
+<Note>
+  Once `isAssignedContinuously` returns `false`, it will remain `false` for the lifetime of the handle, even if the key is reassigned back to this server.
+</Note>
+
+#### Usage in Request Handlers
+
+```scala
+Using.resource(slicelet.createHandle(key)) { handle =>
+  if (handle.isAssignedContinuously) {
+    processRequest(handle, req)
+  } else {
+    throw DatabricksServiceException(
+      ErrorCode.INTERNAL_ERROR,
+      s"$key does not seem to be owned by this pod"
+    )
+  }
+}
+
+def processRequest(handle: SliceKeyHandle, req: Request): Unit = {
+  val state = readFromDb()
+  // ... perform operations ...
+  
+  // Check again before writing to ensure continuous ownership
+  if (handle.isAssignedContinuously) {
+    writeToDb(newState)
+  }
+}
+```
+
+### incrementLoadBy
+
+Accumulates load for the key by the specified value. Dicer uses this information to make load balancing decisions.
+
+```scala
+def incrementLoadBy(value: Int): Unit
+```
+
+<ParamField path="value" type="Int" required>
+  The load value to add. Should be positive; negative or zero values are ignored.
+</ParamField>
+
+<Info>
+  Call this method for **every** request received by the Slicelet, even requests that are load shed or for keys not owned by this Slicelet.
+</Info>
+
+#### Example
+
+```scala
+val handle = slicelet.createHandle(key)
+try {
+  // Report load regardless of ownership
+  handle.incrementLoadBy(100)
+  
+  if (handle.isAssignedContinuously) {
+    processRequest(req)
+  } else {
+    // Still reported load even though we're not serving the request
+    throw new Exception("Key not assigned")
+  }
+} finally {
+  handle.close()
+}
+```
+
+#### Demo Server Example
+
+```scala
+private def withHandle[T](key: Int, operation: String)(thunk: => Future[T]): Future[T] = {
+  val sliceKey = DemoCommon.toSliceKey(key)
+  val handle = slicelet.createHandle(sliceKey)
+  
+  try {
+    if (!handle.isAssignedContinuously) {
+      logger.warn(s"Key $key may not be assigned to this server")
+    }
+    
+    // Report load to Dicer for load balancing
+    handle.incrementLoadBy(100)
+    
+    thunk
+  } catch {
+    case NonFatal(e) =>
+      logger.error(s"Error $operation for key $key: $e")
+      Future.failed(e)
+  } finally {
+    handle.close()
+  }
+}
+```
+
+### key
+
+Returns the slice key associated with this handle.
+
+```scala
+def key: SliceKey
+```
+
+<ResponseField name="return" type="SliceKey">
+  The slice key that was provided when creating this handle.
+</ResponseField>
+
+#### Example
+
+```scala
+val handle = slicelet.createHandle(myKey)
+logger.info(s"Processing request for key: ${handle.key}")
+handle.close()
+```
+
+### close
+
+Marks the end of the pending operation represented by this handle. Must be called exactly once.
+
+```scala
+def close(): Unit
+```
+
+<Warning>
+  Failing to call `close()` can lead to resource leaks. Always use try-finally or `scala.util.Using` to ensure cleanup.
+</Warning>
+
+## Usage Patterns
+
+### Synchronous Operations
+
+Use `scala.util.Using` for automatic resource management:
+
+```scala
+import scala.util.Using
+
+Using.resource(slicelet.createHandle(key)) { handle =>
+  if (handle.isAssignedContinuously) {
+    handle.incrementLoadBy(100)
+    processRequest(handle, req)
+  } else {
+    throw new Exception(s"${handle.key} not owned by this pod")
+  }
+}
+```
+
+### Asynchronous Operations with Future
+
+For operations returning `Future`, use `andThen` to close the handle:
+
+```scala
+import scala.concurrent.Future
+
+val handle = slicelet.createHandle(key)
+try {
+  if (handle.isAssignedContinuously) {
+    handle.incrementLoadBy(100)
+    processRequest(handle, req)
+      .andThen { case _ => handle.close() }
+  } else {
+    throw new Exception(s"${handle.key} not owned by this pod")
+  }
+} catch {
+  case t: Throwable =>
+    // Handle exceptions from else case or thrown synchronously
+    handle.close()
+    throw t
+}
+```
+
+### Helper Method Pattern
+
+Create a reusable helper method to factor out common Dicer logic:
+
+```scala
+private def withHandle[T](key: Int, operation: String)(thunk: => Future[T]): Future[T] = {
+  val sliceKey = DemoCommon.toSliceKey(key)
+  val handle = slicelet.createHandle(sliceKey)
+  
+  try {
+    if (!handle.isAssignedContinuously) {
+      logger.warn(s"Key $key may not be assigned to this server")
+    }
+    
+    handle.incrementLoadBy(100)
+    thunk
+  } catch {
+    case NonFatal(e) =>
+      logger.error(s"Error $operation for key $key: $e")
+      Future.failed(e)
+  } finally {
+    handle.close()
+  }
+}
+
+// Use in request handlers
+override def getValue(request: GetValueRequestP): Future[GetValueResponseP] = {
+  withHandle(request.getKey, "getting value") {
+    val valueOpt = cache.getIfPresent(request.getKey)
+    Future.successful(GetValueResponseP(value = valueOpt))
+  }
+}
+
+override def putValue(request: PutValueRequestP): Future[PutValueResponseP] = {
+  withHandle(request.getKey, "putting value") {
+    cache.put(request.getKey, request.getValue)
+    Future.successful(PutValueResponseP())
+  }
+}
+```
+
+## Thread Safety
+
+<Check>
+  The `SliceKeyHandle` class is thread-safe and can be safely accessed from multiple threads.
+</Check>
+
+## See Also
+
+- [Slicelet](/api/slicelet) - Create handles and manage key assignments
+- [SliceletListener](/api/slicelet-listener) - Listen to assignment changes
+- [Quickstart Guide](/quickstart) - Complete setup example

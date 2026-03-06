@@ -1,0 +1,648 @@
+---
+title: Best Practices
+description: Operational best practices for running Dicer in production
+---
+
+## Configuration Best Practices
+
+### Load Configuration
+
+<AccordionGroup>
+  <Accordion title="Set Accurate max_load_hint">
+    The `max_load_hint` tells Dicer how much load a single pod can handle. This is critical for effective load balancing.
+
+    **How to determine:**
+    
+    1. Run regular load tests against your service
+    2. Measure the maximum sustained load a pod can handle
+    3. Set `max_load_hint` to this value in your target config
+    4. Re-test and adjust as your system evolves
+
+    **Example configuration:**
+    ```protobuf
+    primary_rate_metric_config {
+      # Pod can handle 30k units/second
+      max_load_hint: 30000
+      
+      # Allow 10% imbalance (3000 units)
+      imbalance_tolerance_hint: DEFAULT
+    }
+    ```
+
+    <Warning>
+      If `max_load_hint` is set incorrectly:
+      - Too high: Pods may become overloaded before Dicer rebalances
+      - Too low: Unnecessary key movement, causing cache churn
+    </Warning>
+  </Accordion>
+
+  <Accordion title="Choose the Right imbalance_tolerance_hint">
+    The `imbalance_tolerance_hint` controls how much load imbalance Dicer tolerates before rebalancing.
+
+    **Trade-offs:**
+    - **Lower tolerance**: Better load balance, more key movement
+    - **Higher tolerance**: More stable assignments, potential imbalance
+
+    **Recommended:**
+    - Start with `DEFAULT` (10% of max_load_hint)
+    - Adjust based on your service's sensitivity to:
+      - Cache misses from key movement
+      - Load imbalance impact
+
+    **When to increase tolerance:**
+    - High cache miss penalty
+    - Expensive state initialization
+    - Stable, predictable workloads
+
+    **When to decrease tolerance:**
+    - Low cache miss penalty
+    - Stateless or cheap-to-rebuild state
+    - Highly variable workloads
+  </Accordion>
+
+  <Accordion title="Configure Environment Variables Correctly">
+    Pods must have these environment variables defined:
+
+    ```yaml
+    env:
+      - name: POD_IP
+        valueFrom:
+          fieldRef:
+            fieldPath: status.podIP
+      
+      - name: POD_UID
+        valueFrom:
+          fieldRef:
+            fieldPath: metadata.uid
+      
+      - name: LOCATION
+        value: "kubernetes-cluster:prod/aws/public/us-west-2/production/01"
+    ```
+
+    **LOCATION format:**
+    ```
+    kubernetes-cluster:<env>/<cloud>/<domain>/<region>/<cluster-type>/<instance>
+    ```
+
+    - **env**: Environment (staging, prod, etc.)
+    - **cloud**: Cloud provider (aws, azure, gcp)
+    - **domain**: Regulatory domain (public, gov)
+    - **region**: Geographic region
+    - **cluster-type**: Cluster type identifier
+    - **instance**: Unique cluster instance
+
+    <Info>
+      Dicer uses LOCATION for:
+      - Sharding across multiple clusters
+      - Metrics labeling
+      - Configuration overrides per location
+    </Info>
+  </Accordion>
+</AccordionGroup>
+
+## Load Reporting Best Practices
+
+### Report All Load
+
+<Warning>
+  **Critical:** You must report ALL load to Dicer, including throttled, rejected, or load-shed requests.
+</Warning>
+
+Dicer cannot load balance what it doesn't know about. Report load even for failed requests:
+
+```scala
+// Example: Report load for throttled request
+Using.resource(slicelet.createHandle(key)) { handle =>
+  if (rateLimiter.tryAcquire()) {
+    val result = processRequest(request)
+    handle.incrementLoadBy(1000)  // Report successful request
+    result
+  } else {
+    handle.incrementLoadBy(1000)  // IMPORTANT: Report throttled load too
+    throw new ThrottledException()
+  }
+}
+```
+
+### Choose Simple, Stable Load Metrics
+
+<Tabs>
+  <Tab title="Requests (Recommended)">
+    **Best for most services:**
+    - Easy to attribute to keys
+    - Stable across code changes
+    - Predictable
+
+    ```scala
+    // Report 1000 units per request
+    handle.incrementLoadBy(1000)
+    ```
+
+    Use scaling factors (e.g., 1000) for flexibility if you later need to add variable weights.
+  </Tab>
+
+  <Tab title="Variable Request Costs">
+    **For services with highly skewed request costs:**
+    
+    ```scala
+    val cost = request.requestType match {
+      case READ => 100
+      case WRITE => 1000    // Writes cost 10x more
+      case SCAN => 5000     // Scans cost 50x more
+    }
+    handle.incrementLoadBy(cost)
+    ```
+
+    Weight requests based on relative resource consumption.
+  </Tab>
+
+  <Tab title="Resource Proxies">
+    **For specific bottleneck resources:**
+    
+    - CPU time (if accurately attributable)
+    - Memory usage (convert gauge to rate - see below)
+    - Thread count (for thread-constrained services)
+
+    <Warning>
+      CPU is hard to attribute correctly and noisy. Only use if it's clearly your bottleneck and you can measure it accurately per request.
+    </Warning>
+  </Tab>
+</Tabs>
+
+### Converting Gauge Metrics to Rates
+
+Dicer expects **rate-based** load metrics. For gauge-like metrics (memory, threads), convert to rates:
+
+```java
+def reportLoad(): Unit = {
+  val now = clock.now()
+  val timeSinceLastReport = now - this.lastReportTime
+  
+  for (workUnit <- activeWorkUnits) {
+    Using.resource(slicelet.createHandle(workUnit.key)) { handle =>
+      // Report the "integral" of memory usage over time
+      handle.incrementLoadBy(
+        timeSinceLastReport * workUnit.measureMemory()
+      )
+    }
+  }
+  
+  this.lastReportTime = now
+}
+
+// Call periodically (e.g., every second)
+ec.periodicallyRun(() => reportLoad(), 1.second)
+```
+
+### Keep Load Reporting Stable
+
+<Warning>
+  **Avoid radical changes to load reporting during deployments.**
+</Warning>
+
+During a rolling deployment, Dicer compares load across pods with different load reporting schemes:
+- Half the pods report load using the old scheme
+- Half report using the new scheme
+- Dicer compares "apples to oranges" and makes bad decisions
+
+**Best practices:**
+- Prefer small, incremental tweaks
+- Maintain the rough scale of reported load
+- Test load reporting changes carefully
+- Consider a gradual rollout with monitoring
+
+## Request Handling Best Practices
+
+### Handle Misdirected Requests Gracefully
+
+<Check>
+  **Always serve misdirected requests** - don't reject them.
+</Check>
+
+Some misdirected requests are inevitable due to:
+- Eventual consistency of assignment distribution
+- Network delays
+- Assignment changes in progress
+
+```scala
+def handleRequest(request: Request): Response = {
+  Using.resource(slicelet.createHandle(request.key)) { handle =>
+    if (!handle.isAssigned()) {
+      // Log but still serve
+      misdirectedRequestCounter.increment()
+      logger.warn(s"Serving misdirected request for key=${request.key}")
+    }
+    
+    // Serve the request anyway (may have degraded performance)
+    handle.incrementLoadBy(calculateLoad(request))
+    processRequest(request)
+  }
+}
+```
+
+**Monitoring:**
+- Track misdirected request percentage
+- Alert if rate exceeds 5-10%
+- Include in release qualification
+
+### Use Consistent SliceKey Generation
+
+<Warning>
+  Clients and servers **must** generate identical SliceKeys for the same application key.
+</Warning>
+
+**Best practices:**
+
+1. **Share SliceKey generation code** between client and server:
+   ```scala
+   // Common utility in shared library
+   object KeyUtils {
+     def toSliceKey(appKey: String): SliceKey = {
+       val hash = FarmHash.fingerprint64(appKey.getBytes("UTF-8"))
+       SliceKey.fromLong(hash)
+     }
+   }
+   ```
+
+2. **Use stable hash functions:**
+   - FarmHash (recommended)
+   - Must produce same output across all languages/runtimes
+   - Must have high entropy
+
+3. **Never change hash functions** without careful coordination:
+   - Requires draining traffic
+   - Same data referenced by two SliceKeys during transition
+
+## Kubernetes Configuration
+
+### Graceful Shutdown for Zero Downtime
+
+<Steps>
+  <Step title="Implement Shutdown Hook">
+    Delay shutdown by at least 30 seconds to allow Dicer to reassign keys:
+
+    ```scala
+    // Register shutdown hook
+    ShutdownHookManager.addShutdownHook { () =>
+      logger.info("Shutdown initiated, delaying for 30s...")
+      Thread.sleep(30000)  // Wait for Dicer reassignment
+      logger.info("Proceeding with shutdown")
+    }
+    ```
+  </Step>
+
+  <Step title="Set terminationGracePeriodSeconds">
+    Give Kubernetes enough time for graceful shutdown:
+
+    ```yaml
+    spec:
+      terminationGracePeriodSeconds: 60  # 30s for Dicer + 30s for app cleanup
+    ```
+
+    Recommended: 60-300 seconds depending on your application's shutdown needs.
+  </Step>
+
+  <Step title="Configure Rolling Updates">
+    Update one pod at a time:
+
+    ```yaml
+    spec:
+      strategy:
+        type: RollingUpdate
+        rollingUpdate:
+          maxUnavailable: 1
+          maxSurge: 1
+    ```
+  </Step>
+
+  <Step title="Careful with Readiness Probes">
+    Keep pod routable during shutdown until Dicer reassigns:
+
+    ```yaml
+    readinessProbe:
+      httpGet:
+        path: /health
+        port: 8080
+      initialDelaySeconds: 10
+      periodSeconds: 5
+    ```
+
+    <Warning>
+      Don't fail readiness immediately on shutdown. Dicer needs time to reassign traffic.
+    </Warning>
+  </Step>
+</Steps>
+
+### Network Configuration
+
+<AccordionGroup>
+  <Accordion title="Expose Slicelet RPC Port">
+    Clerks need to connect to Slicelets via RPC.
+
+    **Deployment:**
+    ```yaml
+    containers:
+      - name: server
+        ports:
+          - containerPort: 8080      # Application port
+          - containerPort: 24510     # Slicelet RPC port
+          - containerPort: 7777      # Info service
+    ```
+
+    **Service:**
+    ```yaml
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: my-service
+    spec:
+      type: ClusterIP
+      selector:
+        app: my-service
+      ports:
+        - name: app
+          port: 8080
+          targetPort: 8080
+        - name: slicelet-rpc
+          port: 24510
+          targetPort: 24510
+    ```
+
+    <Info>
+      Default Slicelet RPC port is 24510. Configurable via `databricks.dicer.slicelet.rpc.port`.
+    </Info>
+  </Accordion>
+
+  <Accordion title="Use ClusterIP for Service Discovery">
+    Services must be discoverable via Kubernetes ClusterIP:
+
+    ```yaml
+    apiVersion: v1
+    kind: Service
+    metadata:
+      name: my-service
+    spec:
+      type: ClusterIP  # Required
+      selector:
+        app: my-service
+      ports:
+        - port: 8080
+    ```
+
+    This allows:
+    - Clerks to discover and connect to Slicelets
+    - DNS-based service discovery
+    - Internal cluster networking
+  </Accordion>
+</AccordionGroup>
+
+## Client Integration Best Practices
+
+### Clerk Lifecycle
+
+<Check>
+  **Share Clerks across requests** - don't create a new Clerk per request.
+</Check>
+
+Clerks are thread-safe and should be shared:
+
+```scala
+// GOOD: Single shared Clerk
+object MyClient {
+  private val clerk: Clerk = ClerkFactory.create(
+    targetName = "my-service",
+    sliceletAddress = "my-service.namespace:24510",
+    stubFactory = MyStubFactory
+  )
+  
+  def sendRequest(key: String, request: Request): Response = {
+    val sliceKey = KeyUtils.toSliceKey(key)
+    val stub = clerk.getStubForKey(sliceKey)
+    stub.handleRequest(request)
+  }
+}
+
+// BAD: Creating Clerk per request
+def sendRequest(key: String, request: Request): Response = {
+  val clerk = ClerkFactory.create(...)  // DON'T DO THIS
+  // ...
+}
+```
+
+**Why:** Each Clerk creates gRPC channels and consumes long-lived resources.
+
+### Wait for Initial Assignment
+
+<Info>
+  Clerks need an initial assignment before they can route requests.
+</Info>
+
+For critical dependencies, wait for Clerk readiness before declaring service ready:
+
+```scala
+// Create Clerk
+val clerk = ClerkFactory.create(...)
+
+// Wait for initial assignment (with timeout)
+val timeout = 30.seconds
+if (!clerk.waitForReady(timeout)) {
+  throw new RuntimeException("Clerk did not receive initial assignment")
+}
+
+// Now ready to serve traffic
+readinesProbe.markReady()
+```
+
+This prevents failed requests during startup.
+
+## Monitoring and Alerting
+
+### Essential Metrics
+
+<CardGroup cols={2}>
+  <Card title="Misdirected Requests" icon="route">
+    Track percentage of requests to wrong pods:
+    
+    - Normal: < 1-2%
+    - Warning: > 5%
+    - Critical: > 10%
+    
+    Set up alerts and include in release qualification.
+  </Card>
+
+  <Card title="Load Distribution" icon="scale-balanced">
+    Monitor load across pods:
+    
+    - All pods within `imbalance_tolerance_hint`
+    - No pod exceeding `max_load_hint`
+    - Alert on sustained imbalance
+  </Card>
+
+  <Card title="Assignment Changes" icon="arrows-spin">
+    Track reassignment frequency:
+    
+    - Normal: Changes during load shifts, restarts
+    - Warning: > 5 changes/minute sustained
+    - May indicate thrashing
+  </Card>
+
+  <Card title="Pod Health" icon="heart-pulse">
+    Monitor pod and assignment health:
+    
+    - All pods in Running state
+    - Registered with Assigner
+    - Receiving heartbeat responses
+  </Card>
+</CardGroup>
+
+### Use the Info Service
+
+Regularly inspect the info service during development and debugging:
+
+```bash
+kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+```
+
+Open http://localhost:7777 to view:
+- Current assignment state
+- Load distribution
+- Slice ranges
+- Pod health status
+
+## Testing and Validation
+
+### Use DicerTestEnvironment
+
+Test Dicer integration in unit/integration tests:
+
+```scala
+import com.databricks.dicer.external.DicerTestEnvironment
+
+class MyServiceTest extends AnyFunSuite {
+  test("handles slice reassignment") {
+    val env = DicerTestEnvironment.create()
+    
+    // Create test Slicelets
+    val slicelet1 = env.createSlicelet("my-service", "location1")
+    val slicelet2 = env.createSlicelet("my-service", "location1")
+    
+    // Test assignment changes
+    val assignment = createTestAssignment(slicelet1, slicelet2)
+    env.setAssignment(assignment)
+    
+    // Verify behavior
+    // ...
+  }
+}
+```
+
+### Load Test Before Production
+
+<Steps>
+  <Step title="Calibrate max_load_hint">
+    Run load tests to determine actual pod capacity
+  </Step>
+  
+  <Step title="Test Rolling Restarts">
+    Verify zero downtime during rolling updates
+  </Step>
+  
+  <Step title="Test Pod Failures">
+    Simulate crashes and verify 30s recovery
+  </Step>
+  
+  <Step title="Test Load Shifts">
+    Generate skewed load and verify rebalancing
+  </Step>
+</Steps>
+
+## Production Deployment
+
+### Deployment Checklist
+
+<Steps>
+  <Step title="Configuration">
+    - [ ] Target config checked in for all environments
+    - [ ] `max_load_hint` calibrated via load testing
+    - [ ] `imbalance_tolerance_hint` set appropriately
+    - [ ] Environment variables configured (POD_IP, POD_UID, LOCATION)
+    - [ ] Assigner host configured in server ConfigMap
+  </Step>
+
+  <Step title="Kubernetes Resources">
+    - [ ] ClusterIP service created
+    - [ ] Port 24510 exposed for Slicelet RPC
+    - [ ] Port 7777 exposed for info service (optional)
+    - [ ] `terminationGracePeriodSeconds` ≥ 60
+    - [ ] Rolling update: `maxUnavailable: 1`
+    - [ ] Readiness probe configured
+  </Step>
+
+  <Step title="Code Integration">
+    - [ ] Shutdown hook implemented (30s delay)
+    - [ ] All requests report load to Slicelet
+    - [ ] Misdirected requests handled gracefully
+    - [ ] SliceKey generation shared between client/server
+    - [ ] Clerks are shared (not created per request)
+  </Step>
+
+  <Step title="Monitoring">
+    - [ ] Misdirected request metrics and alerts
+    - [ ] Load distribution monitoring
+    - [ ] Pod health monitoring
+    - [ ] Assignment change frequency tracking
+    - [ ] Info service accessible for debugging
+  </Step>
+
+  <Step title="Testing">
+    - [ ] Load tests completed
+    - [ ] Rolling restart tested
+    - [ ] Crash recovery tested
+    - [ ] Load balancing verified
+  </Step>
+</Steps>
+
+## Common Pitfalls to Avoid
+
+<Warning>
+  **Don't:**
+  
+  - ❌ Reject misdirected requests (serve them with degraded performance)
+  - ❌ Create Clerks per request (share them)
+  - ❌ Forget to report load for failed/throttled requests
+  - ❌ Change load reporting scheme during rolling deployment
+  - ❌ Use unstable hash functions for SliceKey generation
+  - ❌ Set `terminationGracePeriodSeconds` < 30 seconds
+  - ❌ Skip the shutdown hook delay
+  - ❌ Update multiple pods simultaneously in rolling restarts
+</Warning>
+
+<Check>
+  **Do:**
+  
+  - ✅ Report all load, including throttled requests
+  - ✅ Implement 30s shutdown delay
+  - ✅ Share SliceKey generation between client and server
+  - ✅ Run load tests to calibrate `max_load_hint`
+  - ✅ Monitor misdirected request rates
+  - ✅ Use stable, high-entropy hash functions
+  - ✅ Keep load reporting simple and stable
+  - ✅ Test rolling restarts and failures
+</Check>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Monitoring" icon="chart-line" href="/operations/monitoring">
+    Set up comprehensive monitoring for your deployment
+  </Card>
+  <Card title="Troubleshooting" icon="wrench" href="/operations/troubleshooting">
+    Learn how to debug common issues
+  </Card>
+  <Card title="FAQ" icon="circle-question" href="/faq">
+    Find answers to frequently asked questions
+  </Card>
+  <Card title="Configuration" icon="gear" href="/integration/configuration">
+    Review detailed configuration options
+  </Card>
+</CardGroup>

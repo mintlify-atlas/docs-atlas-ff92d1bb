@@ -1,0 +1,237 @@
+---
+title: Slicelet
+description: Core class that allows a server to be assigned keys by Dicer
+---
+
+## Overview
+
+The `Slicelet` class is the primary interface for servers to integrate with Dicer. It enables servers to:
+- Receive key assignments from Dicer
+- Track ownership of keys during request processing
+- Report load metrics for load balancing
+- Listen to assignment changes
+
+<Warning>
+  Only one Slicelet instance may be created per process (except in tests).
+</Warning>
+
+## Creating a Slicelet
+
+```scala
+import com.databricks.dicer.external.{Slicelet, SliceletConf, Target}
+
+val slicelet = Slicelet(sliceletConf, target)
+```
+
+<ParamField path="sliceletConf" type="SliceletConf" required>
+  Configuration for the Slicelet, including Dicer connection settings and TLS options.
+</ParamField>
+
+<ParamField path="target" type="Target" required>
+  Identifies the set of resources sharded by Dicer. This server is one such resource.
+</ParamField>
+
+<ResponseField name="Slicelet" type="Slicelet">
+  A new Slicelet instance that must be started before use.
+</ResponseField>
+
+### Example from Demo Server
+
+```scala
+val conf = new DemoServerConf(Project.DemoServer, rawConfig)
+val target = Target(DemoCommon.TARGET_NAME)
+
+// Create the Slicelet for Dicer integration
+val slicelet = Slicelet(conf, target)
+```
+
+## Methods
+
+### start
+
+Starts the Slicelet and connects to Dicer. This method:
+- Connects to the Dicer service to learn about assignments
+- Informs Dicer that this server is available to handle RPCs
+- Starts the internal RPC service used by Dicer Clerks
+- Invokes the listener (if provided) when assignments change
+
+```scala
+def start(selfPort: Int, listenerOpt: Option[SliceletListener]): Slicelet
+```
+
+<ParamField path="selfPort" type="Int" required>
+  The port on the local server to which Clerk requests will be routed. Used in conjunction with the pod's IP address.
+</ParamField>
+
+<ParamField path="listenerOpt" type="Option[SliceletListener]">
+  Optional listener that is called when the assignment changes. See [SliceletListener](/api/slicelet-listener) for details.
+</ParamField>
+
+<ResponseField name="return" type="Slicelet">
+  Returns `this` for method chaining.
+</ResponseField>
+
+<Warning>
+  Must not be called more than once.
+</Warning>
+
+#### Example
+
+```scala
+val listener = new DemoSliceletListener(slicelet)
+val SERVER_PORT = 8080
+
+slicelet.start(SERVER_PORT, Some(listener))
+```
+
+### createHandle
+
+Creates a handle to track ownership of a key during an in-progress operation. This is the primary method used in request handlers.
+
+```scala
+def createHandle(key: SliceKey): SliceKeyHandle
+```
+
+<ParamField path="key" type="SliceKey" required>
+  The slice key to track ownership for.
+</ParamField>
+
+<ResponseField name="SliceKeyHandle" type="SliceKeyHandle">
+  A handle that tracks ownership of the key. Must be closed when the operation completes.
+</ResponseField>
+
+<Note>
+  You MUST call `SliceKeyHandle.close()` once the operation is complete. Use `scala.util.Using` or try-finally to ensure cleanup.
+</Note>
+
+#### Synchronous Example
+
+```scala
+import scala.util.Using
+
+Using.resource(slicelet.createHandle(key)) { handle =>
+  if (handle.isAssignedContinuously) {
+    // Report load to Dicer
+    handle.incrementLoadBy(100)
+    
+    // Process the request
+    processRequest(handle, req)
+  } else {
+    throw new Exception(s"$key is not owned by this pod")
+  }
+}
+```
+
+#### Asynchronous Example
+
+```scala
+import scala.concurrent.Future
+
+val handle = slicelet.createHandle(key)
+try {
+  if (handle.isAssignedContinuously) {
+    handle.incrementLoadBy(100)
+    processRequest(handle, req)
+      .andThen { case _ => handle.close() }
+  } else {
+    throw new Exception(s"$key is not owned by this pod")
+  }
+} catch {
+  case t: Throwable =>
+    handle.close()
+    throw t
+}
+```
+
+#### Demo Server Pattern
+
+```scala
+private def withHandle[T](key: Int, operation: String)(thunk: => Future[T]): Future[T] = {
+  val sliceKey = DemoCommon.toSliceKey(key)
+  val handle = slicelet.createHandle(sliceKey)
+  
+  try {
+    if (!handle.isAssignedContinuously) {
+      logger.warn(s"Key $key may not be assigned to this server")
+    }
+    
+    handle.incrementLoadBy(100)
+    thunk
+  } finally {
+    handle.close()
+  }
+}
+
+// Usage in request handlers
+override def getValue(request: GetValueRequestP): Future[GetValueResponseP] = {
+  withHandle(request.getKey, "getting value") {
+    val valueOpt = cache.getIfPresent(request.getKey)
+    Future.successful(GetValueResponseP(value = valueOpt))
+  }
+}
+```
+
+### assignedSlices
+
+Returns the slices currently assigned to this server.
+
+```scala
+def assignedSlices: Seq[Slice]
+```
+
+<ResponseField name="return" type="Seq[Slice]">
+  The sequence of slices assigned to this server.
+</ResponseField>
+
+<Warning>
+  The return type is `Seq[Slice]`, not `Seq[SliceKey]`. Calling `assignedSlices.contains(key: SliceKey)` will compile but always return false. Use `SliceKeyHandle.isAssignedContinuously` to check key ownership.
+</Warning>
+
+#### Example
+
+```scala
+override def onAssignmentUpdated(): Unit = {
+  val assignedSlices = slicelet.assignedSlices
+  logger.info(s"Currently assigned ${assignedSlices.size} slices")
+  
+  // Convert to ranges for processing
+  val ranges = assignedSlices.map(sliceToRange)
+  // ... handle assignment changes
+}
+```
+
+## Testing Support
+
+The `forTest` object provides methods for testing. Contact project maintainers before using in production.
+
+### forTest.resourceAddress
+
+Returns the resource address for this Slicelet (the address on which the application is listening).
+
+```scala
+slicelet.forTest.resourceAddress
+```
+
+<Warning>
+  Throws `IllegalStateException` if `start()` has not been called.
+</Warning>
+
+### forTest.stop
+
+Stops the Slicelet in a test environment.
+
+```scala
+slicelet.forTest.stop()
+```
+
+## Thread Safety
+
+<Check>
+  The `Slicelet` class is thread-safe and can be safely accessed from multiple threads.
+</Check>
+
+## See Also
+
+- [SliceKeyHandle](/api/slice-key-handle) - Handle for tracking key ownership
+- [SliceletListener](/api/slicelet-listener) - Interface for receiving assignment updates
+- [Quickstart Guide](/quickstart) - Complete setup example

@@ -1,0 +1,115 @@
+---
+title: "TargetConfigP"
+description: "Configuration proto for defining Dicer targets"
+---
+
+## Overview
+
+The `TargetConfigP` proto message defines the configuration that must be created for external customers to use Dicer. Each configuration file represents a single target and should be placed in `dicer/external/config/`.
+
+The target name is inferred from the filename containing the config (e.g., `demo-cache-app.textproto` creates a target named `demo-cache-app`).
+
+## Message Definition
+
+```protobuf
+message TargetConfigP {
+  optional string owner_team_name = 5;
+  optional TargetConfigFieldsP default_config = 3;
+  repeated TargetConfigOverrideP overrides = 4;
+}
+```
+
+## Fields
+
+<ParamField path="owner_team_name" type="string" required>
+  The name of the team owning this target. Must match one of the names defined in `eng-team-info.json`. Used to notify the team of incidents related to the target (e.g., due to misconfiguration).
+</ParamField>
+
+<ParamField path="default_config" type="TargetConfigFieldsP" required>
+  The default configuration to use in k8s clusters where no override is defined in `overrides`. Contains the load balancing and replication settings.
+</ParamField>
+
+<ParamField path="overrides" type="TargetConfigOverrideP[]">
+  Overrides for specific k8s clusters. Each `databricks.caching.ConfigScopeP` override may be referenced at most once in this collection.
+</ParamField>
+
+## TargetConfigFieldsP
+
+Contains the actual configuration settings for a Dicer target.
+
+```protobuf
+message TargetConfigFieldsP {
+  optional LoadBalancingMetricConfigP primary_rate_metric_config = 1;
+  optional KeyReplicationConfigP key_replication_config = 2;
+}
+```
+
+<ParamField path="primary_rate_metric_config" type="LoadBalancingMetricConfigP" required>
+  Load balancing configuration for the primary rate metric. See [Load Balancing Config](/api/configuration/load-balancing-config) for details.
+</ParamField>
+
+<ParamField path="key_replication_config" type="KeyReplicationConfigP">
+  Configuration for asymmetric key replication. If unset, defaults to single replica (`min_replicas == max_replicas == 1`).
+  
+  **Fields:**
+  - `min_replicas` (int32): Minimum number of replicas (assigned resources) that a Slice will have. Satisfied whenever possible, but limited by total available resources.
+  - `max_replicas` (int32): Maximum number of replicas that a Slice will have. Dicer may replicate hot Slices beyond `min_replicas` but never exceeds this limit.
+</ParamField>
+
+## TargetConfigOverrideP
+
+Defines configuration overrides that apply to specific k8s clusters.
+
+```protobuf
+message TargetConfigOverrideP {
+  repeated databricks.caching.ConfigScopeP override_scopes = 1;
+  optional TargetConfigFieldsP override_config = 2;
+}
+```
+
+<ParamField path="override_scopes" type="ConfigScopeP[]">
+  K8s clusters to which this override applies. A specific config scope may be referenced at most once in the parent `TargetConfigP.overrides` collection.
+</ParamField>
+
+<ParamField path="override_config" type="TargetConfigFieldsP">
+  The overriding configuration. This override is merged into the parent `TargetConfigP.default_config` using protobuf `mergeFrom` semantics.
+  
+  **Warning:** Protobuf `mergeFrom` is NOT the same as Jsonnet's `std.mergePatch`:
+  - Singular fields are overridden when defined (same as Jsonnet)
+  - Repeated fields are **concatenated** (Jsonnet replaces the entire array)
+</ParamField>
+
+## Example Configuration
+
+Here's a complete example from the demo application:
+
+```protobuf
+# proto-file: dicer/external/proto/target.proto
+# proto-message: TargetConfigP
+
+owner_team_name: "demo-team"
+
+default_config {
+  primary_rate_metric_config {
+    # Set based on load testing - this example expects ~50,000 load units/sec per pod
+    max_load_hint: 50000
+    
+    # TIGHT tolerance for faster reaction to imbalance (most apps should use DEFAULT)
+    imbalance_tolerance_hint: TIGHT
+  }
+}
+```
+
+## Best Practices
+
+1. **Set owner_team_name accurately** - This ensures proper incident notifications
+2. **Use load testing to determine max_load_hint** - See the user guide for methodology
+3. **Start with DEFAULT imbalance tolerance** - Only tune to TIGHT or LOOSE based on empirical evidence
+4. **Test overrides carefully** - Remember that repeated fields are concatenated, not replaced
+5. **Document your configuration choices** - Include comments explaining load calculations
+
+## Related
+
+- [Load Balancing Config](/api/configuration/load-balancing-config) - Detailed load balancing settings
+- [Configuration Guide](/guides/configuration) - Step-by-step setup instructions
+- [Target Management](/api/core/target) - Target runtime behavior

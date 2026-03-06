@@ -1,0 +1,193 @@
+---
+title: Clerk
+description: Route requests to the right resource in your cluster
+---
+
+The `Clerk` class allows callers to route requests to the right resource (e.g., pod) in the same cluster. It provides thread-safe, synchronous, and non-blocking operations for key-based routing.
+
+<Warning>
+Cross-cluster routing is **not** supported as of May 2025. Please reach out to maintainers if you have a cross-cluster use case.
+</Warning>
+
+## Creating a Clerk
+
+<ParamField path="create" type="method">
+  Creates a new Clerk instance for a given target.
+  
+  <ParamField path="clerkConf" type="ClerkConf" required>
+    Configuration for the Clerk, including TLS options
+  </ParamField>
+  
+  <ParamField path="target" type="Target" required>
+    The target service to route requests to (e.g., a Kubernetes StatefulSet)
+  </ParamField>
+  
+  <ParamField path="sliceletHostName" type="String" required>
+    The domain name address of the Slicelet service that serves assignments, usually backed by ClusterIP
+  </ParamField>
+  
+  <ParamField path="stubFactory" type="ResourceAddress => Stub" required>
+    A function that creates a stub (e.g., gRPC stub) from a ResourceAddress
+  </ParamField>
+</ParamField>
+
+```scala
+val target = Target("my-service")
+val sliceletHostName = "my-service.default.svc.cluster.local"
+
+// Define a stub factory that creates gRPC stubs
+val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { resourceAddress =>
+  val uri = resourceAddress.uri
+  val channelBuilder = Grpc.newChannelBuilderForAddress(
+    uri.getHost,
+    uri.getPort,
+    InsecureChannelCredentials.create()
+  )
+  DemoServiceGrpc.stub(channelBuilder.build())
+}
+
+// Create the Clerk
+val clerk: Clerk[DemoServiceGrpc.DemoServiceStub] =
+  Clerk.create(clerkConf, target, sliceletHostName, stubFactory)
+```
+
+<Note>
+Only one `Clerk` may be created per `target` per process, except in tests.
+</Note>
+
+## Instance Methods
+
+### getStubForKey
+
+Returns the stub for the resource affinitized to the given key.
+
+```scala
+def getStubForKey(key: SliceKey): Option[Stub]
+```
+
+<ParamField path="key" type="SliceKey" required>
+  The key to look up routing information for
+</ParamField>
+
+<ResponseField name="return" type="Option[Stub]">
+  - `Some(stub)` if a resource is known for the key
+  - `None` if no resource is known yet (Clerk hasn't received initial assignment)
+  
+  If multiple resources are affinitized to the key, a random resource will be chosen.
+</ResponseField>
+
+```scala
+// Look up the stub for a specific key
+val sliceKey: SliceKey = SliceKey("user-12345")
+
+clerk.getStubForKey(sliceKey) match {
+  case Some(stub) =>
+    // Use the stub to make RPC calls
+    val response = stub.getValue(GetValueRequest(key = 12345))
+    
+  case None =>
+    // No resource available yet - Clerk may still be initializing
+    logger.warn("No stub available for key")
+}
+```
+
+<Warning>
+The mapping of SliceKeys to resources is updated asynchronously. There's no guarantee that the Slicelet to which a request is routed will still own the key when it receives the request. Always check for ownership/affinity on the Slicelet side when handling requests.
+</Warning>
+
+### ready
+
+A future that succeeds when the Clerk has received an initial resource mapping and is ready to route requests.
+
+```scala
+def ready: Future[Unit]
+```
+
+<ResponseField name="return" type="Future[Unit]">
+  - Succeeds when the Clerk has received initial assignments
+  - Fails if there is a permanent error preventing the Clerk from starting (e.g., configuration error)
+</ResponseField>
+
+```scala
+import scala.concurrent.Await
+import scala.concurrent.duration._
+
+// Wait for the Clerk to be ready before sending requests
+logger.info("Waiting for Clerk to be ready...")
+Await.result(clerk.ready, 60.seconds)
+logger.info("Clerk is ready, starting request loop")
+
+// Now safe to use getStubForKey
+clerk.getStubForKey(sliceKey) match {
+  case Some(stub) => // Process request
+  case None => // Handle unexpected None
+}
+```
+
+## Thread Safety
+
+The `Clerk` is thread-safe and all calls are synchronous and non-blocking. You can safely call `getStubForKey` from multiple threads concurrently.
+
+## Forwarding Loops
+
+If a Clerk is being used for forwarding (e.g., an RPC is first sent to a random pod, which then sends it to an assigned peer pod in the same service), there is a risk of forwarding loops where two servers believe the other is assigned a particular key and ping pong a request.
+
+<Tip>
+To avoid forwarding loops:
+- Use a separate logical RPC for the initial unaffinitized request and the subsequent affinitized request
+- When possible, avoid forwarding in general and consider proxying or redirects instead
+- See [Addressing Cascading Failures](https://sre.google/sre-book/addressing-cascading-failures/) for more guidance
+</Tip>
+
+## Complete Example
+
+Here's a complete example from the demo client:
+
+```scala
+import scala.concurrent.{Await, Future}
+import scala.concurrent.duration._
+import io.grpc.{Grpc, InsecureChannelCredentials}
+import com.databricks.dicer.external.{Clerk, ResourceAddress, SliceKey, Target}
+
+// Configuration setup
+val conf = new DemoClientConf(Project.DemoClient, rawConfig)
+val target = Target("demo-target")
+val sliceletHostName = System.getenv("SLICELET_HOST")
+
+// Create stub factory for gRPC
+val stubFactory: ResourceAddress => DemoServiceGrpc.DemoServiceStub = { resourceAddress =>
+  val uri = resourceAddress.uri
+  val channelBuilder = Grpc.newChannelBuilderForAddress(
+    uri.getHost,
+    uri.getPort,
+    InsecureChannelCredentials.create()
+  )
+  DemoServiceGrpc.stub(channelBuilder.build())
+}
+
+// Create and initialize Clerk
+val clerk: Clerk[DemoServiceGrpc.DemoServiceStub] =
+  Clerk.create(conf, target, sliceletHostName, stubFactory)
+
+// Wait for Clerk to be ready
+Await.result(clerk.ready, 60.seconds)
+
+// Use Clerk to route requests
+val sliceKey: SliceKey = SliceKey("my-key")
+clerk.getStubForKey(sliceKey) match {
+  case Some(stub) =>
+    val request = GetValueRequestP(key = Some(123))
+    val responseFuture: Future[GetValueResponseP] = stub.getValue(request)
+    val response = Await.result(responseFuture, 5.seconds)
+    println(s"Value: ${response.value}")
+    
+  case None =>
+    println("No stub available for key")
+}
+```
+
+## See Also
+
+- [ResourceAddress](/api/resource-address) - The address type used by stub factories
+- [SliceKey](/api/slice-key) - The key type used for routing
+- [Target](/api/target) - Target service configuration

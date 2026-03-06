@@ -1,0 +1,164 @@
+---
+title: "LoadBalancingMetricConfigP"
+description: "Configuration for Dicer load balancing behavior"
+---
+
+## Overview
+
+The `LoadBalancingMetricConfigP` proto message configures load balancing for a specific metric. Dicer is agnostic about load units (they may represent queries per second, bytes per second, etc.) but requires applications to provide hints about the scale of load measurements.
+
+## Message Definition
+
+```protobuf
+message LoadBalancingMetricConfigP {
+  optional double max_load_hint = 1;
+  optional ImbalanceToleranceHintP imbalance_tolerance_hint = 2;
+  optional ReservationHintP uniform_load_reservation_hint = 3;
+}
+```
+
+## Fields
+
+<ParamField path="max_load_hint" type="double" required>
+  The maximum load that a resource (pod) can handle. This hint allows Dicer to understand the scale of load measurements (is 10 units of load a lot?).
+  
+  This parameter is a **"hint"** because Dicer cannot always prevent load from exceeding this value. For example, if total offered load is 1000 QPS across 5 pods with a max load hint of 100 QPS, each pod will average 200 QPS regardless of Dicer's assignment.
+  
+  **Setting this value:** Conduct load testing to determine the maximum sustainable load per pod in your production environment.
+</ParamField>
+
+<ParamField path="imbalance_tolerance_hint" type="ImbalanceToleranceHintP">
+  The tolerance for load imbalance in this metric. "Tighter" tolerances result in better load balancing but also more frequent key movement as Dicer fine-tunes assignments.
+  
+  **Recommendation:** Start with `DEFAULT` and switch to `TIGHT` or `LOOSE` based on empirical evidence.
+  
+  **Values:**
+  - `DEFAULT` (0) - Appropriate for most applications. Load balancing performed when imbalance exceeds ~10%
+  - `TIGHT` (1) - For applications very sensitive to imbalance that can tolerate regular key movement. Threshold: ~2.5%
+  - `LOOSE` (2) - For applications with spare capacity where key movement is expensive/disruptive. Threshold: ~40%
+  
+  These are **"hints"** because Dicer cannot always ensure load imbalance stays within bounds:
+  - Individual hot keys may overload a single pod
+  - Rapidly changing load patterns may temporarily exceed thresholds
+</ParamField>
+
+<ParamField path="uniform_load_reservation_hint" type="ReservationHintP">
+  The capacity to reserve for future load that is uniformly distributed in the key space. By default, sharded services use `NO_RESERVATION` (recommended), meaning Dicer bases load balancing on measured load plus a negligible 1% reservation.
+  
+  **Values:**
+  - `NO_RESERVATION` (0) - Default and recommended. Uses 1% reservation to handle sparse loads during ramp-up
+  - `SMALL_RESERVATION` (1) - Reserves 10% of `max_load_hint` per pod
+  - `MEDIUM_RESERVATION` (2) - Reserves 20% of `max_load_hint` per pod
+  - `LARGE_RESERVATION` (3) - Reserves 40% of `max_load_hint` per pod
+  
+  **When to use reservations:** Only when reserved load is uniformly distributed and future load is not predicted by past load.
+  
+  **Tradeoffs:**
+  - Larger reservations limit Dicer's ability to react to actual load imbalance
+  - Not viable for heavily utilized services
+  - Requires significant over-provisioning and load testing
+</ParamField>
+
+## Imbalance Calculation
+
+Dicer uses `max_load_hint` to calculate the **imbalance ratio**:
+
+```
+imbalance_ratio = (peak_pod_load - average_pod_load) / max_load_hint
+```
+
+**Example:** If the average pod handles 500 QPS, the hottest pod handles 600 QPS, and `max_load_hint` is 1000 QPS:
+
+```
+imbalance_ratio = (600 - 500) / 1000 = 0.10 = 10%
+```
+
+With `DEFAULT` tolerance, this 10% imbalance triggers rebalancing.
+
+## Load Reservation Example
+
+Consider this configuration:
+
+```protobuf
+max_load_hint: 1000  # QPS per pod
+uniform_load_reservation_hint: MEDIUM_RESERVATION  # 20% of max_load_hint
+```
+
+With 10 pods:
+- Total max load: 10,000 QPS (1000 × 10)
+- Reserved load: 2,000 QPS (20% of 10,000)
+- Dicer assumes 2,000 QPS of additional uniformly-distributed load may arrive
+
+## Configuration Examples
+
+### Basic Configuration (Recommended)
+
+```protobuf
+primary_rate_metric_config {
+  max_load_hint: 50000
+  # Omit imbalance_tolerance_hint to use DEFAULT
+  # Omit uniform_load_reservation_hint to use NO_RESERVATION
+}
+```
+
+### High-Sensitivity Application
+
+```protobuf
+primary_rate_metric_config {
+  max_load_hint: 100000
+  imbalance_tolerance_hint: TIGHT  # React to small imbalances
+}
+```
+
+### Spare Capacity with Expensive Key Movement
+
+```protobuf
+primary_rate_metric_config {
+  max_load_hint: 75000
+  imbalance_tolerance_hint: LOOSE  # Tolerate more imbalance
+}
+```
+
+### Unpredictable Uniform Load
+
+```protobuf
+primary_rate_metric_config {
+  max_load_hint: 80000
+  uniform_load_reservation_hint: MEDIUM_RESERVATION  # Reserve 20% capacity
+}
+```
+
+## Best Practices
+
+1. **Always set max_load_hint** - Use load testing to determine realistic values
+2. **Start with defaults** - Use `DEFAULT` tolerance and `NO_RESERVATION` initially
+3. **Tune based on metrics** - Adjust only after observing production behavior
+4. **Ensure over-provisioning with reservations** - Larger reservations require more spare capacity
+5. **Document your reasoning** - Explain why you chose specific tolerance or reservation settings
+
+## Choosing Imbalance Tolerance
+
+| Scenario | Tolerance | Reason |
+|----------|-----------|--------|
+| High utilization, expensive key movement | `LOOSE` | Minimize disruption |
+| Low utilization, hot pods | `TIGHT` | Aggressive rebalancing |
+| Normal operations | `DEFAULT` | Balanced approach |
+| Transient load spikes | `LOOSE` | Avoid overreaction |
+
+## When to Use Reservations
+
+✅ **Use reservations when:**
+- Load is truly uniformly distributed (high-quality hash)
+- Future load is unpredictable
+- Service is significantly over-provisioned
+
+❌ **Avoid reservations when:**
+- Service is heavily utilized
+- Load is consistent over time (let Dicer react to measured load)
+- Hot keys are present (not uniform distribution)
+
+## Related
+
+- [TargetConfigP](/api/configuration/target-config) - Parent configuration structure
+- [Monitoring Load Balance](/guides/monitoring#load-balance) - Tracking imbalance metrics
+- [Tuning Performance](/guides/performance-tuning) - Optimization strategies

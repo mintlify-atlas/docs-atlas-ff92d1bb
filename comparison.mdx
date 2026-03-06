@@ -1,0 +1,125 @@
+---
+title: Comparison with Apache Helix
+description: How Dicer differs from Apache Helix for service sharding
+---
+
+[Apache Helix](https://helix.apache.org/) is another system that can be used to shard services. This page explains the key differences between Dicer and Helix to help you understand which solution might be better suited for your use case.
+
+## Design Philosophy
+
+The fundamental difference lies in the original design goals:
+
+<CardGroup cols={2}>
+  <Card title="Apache Helix" icon="database">
+    Designed and created to support sharding of **distributed databases**
+  </Card>
+  <Card title="Dicer" icon="memory">
+    Created for sharding of **in-memory soft state and RPC services**
+  </Card>
+</CardGroup>
+
+## Key Differences
+
+### Consistency Model
+
+<Tip>
+**Helix** maintains a consistent view of its assignment on servers
+
+**Dicer** favors availability with eventual consistency
+</Tip>
+
+This design choice makes Dicer more suitable for high-availability RPC services where continued operation during network partitions is critical.
+
+### Load Balancing
+
+#### Dicer's Approach
+
+- Load balances based on **real-time signals** to ensure individual servers don't get overloaded
+- Allows services to run with **good utilization** without risking overload
+- Dynamic slice boundaries that **adapt to changing load patterns**
+- Can **isolate a single hot key** to its own slice and assign it to a dedicated pod if needed
+- Supports **asymmetric key replication**, where the replication factor of slices can vary dynamically based on load
+
+#### Helix's Approach
+
+- Does **not support load balancing** based on load reporting
+- Uses **fixed ranges** (partitions) with fixed replication factors
+- Simply balances the **number** of partitions per server, not the actual load
+
+### Zero Downtime for Rolling Restarts
+
+<Note>
+**Dicer** leverages the Slicelet (server side library) to automatically communicate planned termination events, enabling zero downtime for services **even if there is just a single replica**.
+</Note>
+
+**Helix** requires:
+- Manual integration into the application lifecycle to react to termination events
+- Multiple replicas for zero downtime
+
+### Leader/Standby Support
+
+- **Helix** can configure leaders and standbys within each partition/slice
+- **Dicer** does not currently support this feature
+
+### Dependencies
+
+<CardGroup cols={2}>
+  <Card title="Helix" icon="sitemap">
+    Requires **Zookeeper** as a dependency
+  </Card>
+  <Card title="Dicer" icon="check">
+    Does **not need any other dependency** for its operation
+  </Card>
+</CardGroup>
+
+## Feature Comparison Table
+
+| Feature | Dicer | Apache Helix |
+|---------|-------|-------------|
+| **Primary Use Case** | In-memory soft state & RPC services | Distributed databases |
+| **Consistency Model** | Eventual consistency (favors availability) | Strong consistency |
+| **Load-based Balancing** | Yes - real-time load signals | No - balances partition count only |
+| **Dynamic Slice Boundaries** | Yes | No (fixed partitions) |
+| **Hot Key Isolation** | Yes | No |
+| **Asymmetric Replication** | Yes - dynamic based on load | No - fixed replication factor |
+| **Zero Downtime (Single Replica)** | Yes - automatic via Slicelet | No - requires multiple replicas |
+| **Termination Event Handling** | Automatic | Manual integration required |
+| **Leader/Standby Configuration** | No | Yes |
+| **External Dependencies** | None | Requires Zookeeper |
+
+## When to Choose Dicer
+
+Dicer is ideal for:
+
+- **In-memory caching services** that need to maintain state with low latency
+- **RPC services** where requests need to be routed to pods with relevant state
+- Services with **highly skewed workloads** and hot keys
+- Applications that need **zero downtime** during rolling restarts with minimal replicas
+- Services that need to **react to real-time load** patterns
+- Environments where you want to **minimize external dependencies**
+
+## When to Consider Helix
+
+Helix may be more appropriate for:
+
+- **Distributed database sharding** where strong consistency is required
+- Systems that need **leader/standby configurations** within partitions
+- Applications already using Zookeeper infrastructure
+- Workloads with **predictable, uniform load distribution**
+
+## Learn More
+
+For more details on Dicer's design and motivation, see:
+
+- [Blog Post](https://www.databricks.com/blog/open-sourcing-dicer-databricks-auto-sharder) - Background and motivation for Dicer
+- [Core Concepts](/concepts/overview) - Understanding Dicer's architecture
+- [Getting Started](/quickstart) - Try Dicer with the demo
+
+### Academic Papers
+
+For the research and academic foundations behind Dicer:
+
+- [Slicer: Auto-Sharding for Datacenter Applications](https://www.usenix.org/system/files/conference/osdi16/osdi16-adya.pdf) - OSDI 2016
+- [Fast key-value stores: An idea whose time has come and gone](https://dl.acm.org/doi/10.1145/3317550.3321434) - HotOS 2019
+- [Stateful services: low latency, efficiency, scalability — pick three](https://hpts.ws/papers/2024/2024_session8_adya.pptx) - HPTS 2024
+- [Rethinking the cost of distributed caches for datacenter services](https://doi.org/10.1145/3772356.3772388) - HotNets 2025

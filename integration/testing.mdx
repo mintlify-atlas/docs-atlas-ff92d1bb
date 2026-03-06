@@ -1,0 +1,566 @@
+---
+title: "Testing Integration"
+description: "Test your Dicer integration locally and in staging environments"
+---
+
+## Overview
+
+Dicer provides a test environment for unit testing and integration testing your Dicer-enabled services. This guide covers local testing, staging deployment, and production readiness verification.
+
+## Local Testing with DicerTestEnvironment
+
+### Test Environment Setup
+
+The `DicerTestEnvironment` provides a high-fidelity Dicer simulation for tests:
+
+```scala
+import com.databricks.dicer.external.{DicerTestEnvironment, Target, Slicelet, Clerk}
+
+class MySuite extends DatabricksTest {
+  // Create environment once for entire test suite
+  private val env = DicerTestEnvironment.create()
+  
+  override def afterAll(): Unit = {
+    env.stop()
+    super.afterAll()
+  }
+  
+  test("Hello, Dicer!") {
+    val target = Target("hello_dicer_target")
+    
+    // Create Slicelet with test configuration
+    val slicelet = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+    
+    // Create Clerk with test configuration
+    val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet))
+    
+    // Your test code here
+    
+    // Cleanup
+    clerk.forTest.stop()
+    slicelet.forTest.stop()
+  }
+}
+```
+
+<Note>
+  Create one `DicerTestEnvironment` per test suite, but use different `Target` names for each test to avoid interference.
+</Note>
+
+### Normal Mode Testing
+
+In normal mode, Dicer generates assignments automatically:
+
+```scala
+test("Dicer automatically balances load") {
+  val target = Target("load_balancing_test")
+  
+  // Create 2 Slicelets
+  val slicelet1 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+  val slicelet2 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+  
+  slicelet1.start(8080, None)
+  slicelet2.start(8081, None)
+  
+  // Create Clerk
+  val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet1))
+  Await.result(clerk.ready, 10.seconds)
+  
+  // Send requests - Dicer will balance load
+  (0 until 1000).foreach { key =>
+    val sliceKey = toSliceKey(key)
+    clerk.getStubForKey(sliceKey) match {
+      case Some(stub) => sendRequest(stub, key)
+      case None => fail(s"No stub for key $key")
+    }
+  }
+  
+  // Verify load is reported
+  val totalLoad = env.getTotalAttributedLoad(target)
+  totalLoad should be > 0.0
+  
+  // Cleanup
+  clerk.forTest.stop()
+  slicelet1.forTest.stop()
+  slicelet2.forTest.stop()
+}
+```
+
+### Frozen Mode Testing
+
+In frozen mode, you control exactly which keys are assigned to which pods:
+
+```scala
+test("Specific key assignment") {
+  val target = Target("frozen_assignment_test")
+  
+  val slicelet1 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+  val slicelet2 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+  
+  slicelet1.start(8080, None)
+  slicelet2.start(8081, None)
+  
+  // Build custom assignment
+  val builder = env.newAssignmentBuilder()
+  val key42 = toSliceKey(42)
+  val key100 = toSliceKey(100)
+  
+  builder.add(key42, slicelet1)   // Key 42 goes to slicelet1
+  builder.add(key100, slicelet2)  // Key 100 goes to slicelet2
+  
+  val assignment = builder.build()
+  val handle = env.setAndFreezeAssignment(target, assignment)
+  
+  // Create Clerk and wait for assignment
+  val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet1))
+  Await.result(clerk.ready, 10.seconds)
+  
+  // Wait for Clerk to receive frozen assignment
+  TestUtils.awaitCondition(10.seconds) {
+    env.hasReceivedAtLeast(handle, clerk)
+  }
+  
+  // Verify routing
+  clerk.getStubForKey(key42) match {
+    case Some(stub) => 
+      // Should route to slicelet1
+      verifyStubPointsTo(stub, "localhost:8080")
+    case None => fail("No stub for key 42")
+  }
+  
+  // Cleanup
+  clerk.forTest.stop()
+  slicelet1.forTest.stop()
+  slicelet2.forTest.stop()
+}
+```
+
+### Assignment Change Testing
+
+Test how your application handles key reassignments:
+
+```scala
+test("Handle assignment changes") {
+  val target = Target("assignment_change_test")
+  
+  val slicelet1 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+  val slicelet2 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+  
+  slicelet1.start(8080, None)
+  slicelet2.start(8081, None)
+  
+  val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet1))
+  Await.result(clerk.ready, 10.seconds)
+  
+  val key = toSliceKey(42)
+  
+  // Initial assignment: key 42 on slicelet1
+  val assignment1 = env.newAssignmentBuilder()
+    .add(key, slicelet1)
+    .build()
+  val handle1 = env.setAndFreezeAssignment(target, assignment1)
+  
+  TestUtils.awaitCondition(10.seconds) {
+    env.hasReceivedAtLeast(handle1, clerk) && 
+    env.hasReceivedAtLeast(handle1, slicelet1)
+  }
+  
+  // Write data
+  clerk.getStubForKey(key).foreach { stub =>
+    Await.result(stub.putValue(PutValueRequestP(key = Some(42), value = Some("test"))), 5.seconds)
+  }
+  
+  // Reassign key 42 to slicelet2
+  val assignment2 = env.newAssignmentBuilder()
+    .add(key, slicelet2)
+    .build()
+  val handle2 = env.setAndFreezeAssignment(target, assignment2)
+  
+  TestUtils.awaitCondition(10.seconds) {
+    env.hasReceivedAtLeast(handle2, clerk) && 
+    env.hasReceivedAtLeast(handle2, slicelet2)
+  }
+  
+  // Verify routing now goes to slicelet2
+  clerk.getStubForKey(key) match {
+    case Some(stub) => 
+      verifyStubPointsTo(stub, "localhost:8081")
+    case None => fail("No stub after reassignment")
+  }
+  
+  // Cleanup
+  clerk.forTest.stop()
+  slicelet1.forTest.stop()
+  slicelet2.forTest.stop()
+}
+```
+
+### Testing with TLS
+
+Test mTLS connections:
+
+```scala
+test("TLS connections") {
+  // Configure TLS paths
+  val tlsConfig = DicerTlsFilePathsConfig(
+    serverTlsPaths = DicerTlsFilePaths(
+      keystorePath = "path/to/server-keystore.jks",
+      truststorePath = "path/to/server-truststore.jks"
+    ),
+    clientTlsPaths = DicerTlsFilePaths(
+      keystorePath = "path/to/client-keystore.jks",
+      truststorePath = "path/to/client-truststore.jks"
+    )
+  )
+  
+  val env = DicerTestEnvironment.create(tlsFilePathsConfigOpt = Some(tlsConfig))
+  
+  // Test with TLS-enabled Slicelets and Clerks
+  // ...
+  
+  env.stop()
+}
+```
+
+## Integration Testing in Kubernetes
+
+### Staging Environment Deployment
+
+<Steps>
+  <Step title="Deploy to staging cluster">
+    Deploy your service to a staging Kubernetes cluster:
+    
+    ```bash
+    # Build and push images
+    docker build -t your-registry/demo-server:staging .
+    docker push your-registry/demo-server:staging
+    
+    # Deploy with Helm
+    helm install demo-server ./helm/demo-server \
+      --namespace demo-server \
+      --create-namespace \
+      --set image.tag=staging \
+      --set location.kubernetesClusterUri="kubernetes-cluster:staging/aws/us-west-2/eks/cluster-1"
+    ```
+  </Step>
+  
+  <Step title="Verify pod startup">
+    Check that Slicelets connect to Dicer:
+    
+    ```bash
+    kubectl logs -n demo-server deployment/demo-server --tail=50
+    ```
+    
+    Look for:
+    ```
+    Slicelet started for target demo-cache-app
+    Assignment updated - Added: [...], Removed: []
+    ```
+  </Step>
+  
+  <Step title="Deploy client">
+    Deploy a test client:
+    
+    ```bash
+    helm install demo-client ./helm/demo-client \
+      --namespace demo-client \
+      --create-namespace \
+      --set image.tag=staging
+    ```
+  </Step>
+  
+  <Step title="Verify end-to-end flow">
+    Check client logs for successful requests:
+    
+    ```bash
+    kubectl logs -n demo-client deployment/demo-client --tail=50
+    ```
+    
+    Look for:
+    ```
+    Clerk is ready, starting request loop
+    Request #1: Op=GET, Key=42, Value=Some(value)
+    ```
+  </Step>
+</Steps>
+
+### Load Testing
+
+Verify Dicer balances load correctly:
+
+```bash
+# Scale servers to 3 replicas
+kubectl scale -n demo-server deployment/demo-server --replicas=3
+
+# Monitor load distribution
+kubectl top pods -n demo-server
+
+# Check Dicer assignment updates
+kubectl logs -n demo-server deployment/demo-server | grep "Assignment updated"
+```
+
+### Failure Testing
+
+<Tabs>
+  <Tab title="Pod Restart">
+    Test graceful handling of pod restarts:
+    
+    ```bash
+    # Delete a pod
+    kubectl delete pod -n demo-server <pod-name>
+    
+    # Watch reassignment
+    kubectl logs -n demo-client deployment/demo-client --follow
+    ```
+    
+    Expected behavior:
+    - Clients receive assignment updates
+    - Requests temporarily fail, then succeed
+    - New pod receives key assignments
+  </Tab>
+  
+  <Tab title="Network Partition">
+    Test behavior when Assigner is unreachable:
+    
+    ```bash
+    # Block Assigner with NetworkPolicy (temporarily)
+    kubectl apply -f test/network-policy-block-assigner.yaml
+    
+    # Observe behavior
+    kubectl logs -n demo-server deployment/demo-server --follow
+    
+    # Restore connectivity
+    kubectl delete -f test/network-policy-block-assigner.yaml
+    ```
+    
+    Expected behavior:
+    - Slicelets log connection errors
+    - Existing assignments remain valid
+    - New assignments resume after restoration
+  </Tab>
+  
+  <Tab title="Load Spike">
+    Test Dicer's response to load imbalance:
+    
+    ```bash
+    # Generate skewed load (send all requests to a few keys)
+    kubectl exec -n demo-client deployment/demo-client -- \
+      ./load-test --keys=0-100 --duration=60s
+    
+    # Monitor reassignments
+    kubectl logs -n demo-server deployment/demo-server | grep "Assignment updated"
+    ```
+    
+    Expected behavior:
+    - Dicer detects load imbalance
+    - Hot keys are reassigned
+    - Load balances across pods
+  </Tab>
+</Tabs>
+
+## Metrics and Monitoring
+
+Monitor key metrics during testing:
+
+### Server Metrics
+
+- `dicer.slicelet.assigned_slices` - Number of slices assigned to this pod
+- `dicer.slicelet.reported_load` - Total load reported to Dicer
+- `dicer.slicelet.unassigned_key_requests` - Requests for unassigned keys
+- `dicer.slicelet.assignment_updates` - Count of assignment changes
+
+### Client Metrics
+
+- `dicer.clerk.assignment_generation` - Current assignment generation number
+- `dicer.clerk.connected_servers` - Number of server connections
+- `dicer.clerk.no_stub_errors` - Requests with no available stub
+
+### Query Metrics
+
+```bash
+# Prometheus queries
+rate(dicer_slicelet_unassigned_key_requests_total[5m])  # Unassigned key rate
+sum by (pod) (dicer_slicelet_reported_load)             # Load per pod
+dicer_clerk_assignment_generation                        # Assignment version
+```
+
+## Production Readiness Checklist
+
+Before deploying to production:
+
+<Accordion title="Configuration">
+  - [ ] Target configuration created for prod environment
+  - [ ] `max_load_hint` set based on load testing
+  - [ ] `owner_team_name` configured for incident notifications
+  - [ ] Configuration overrides tested for multi-region
+</Accordion>
+
+<Accordion title="Kubernetes">
+  - [ ] `POD_IP`, `POD_UID`, `LOCATION` environment variables set
+  - [ ] `terminationGracePeriodSeconds` configured (≥60s recommended)
+  - [ ] Graceful shutdown logic implemented
+  - [ ] Network policies allow Dicer traffic
+  - [ ] TLS configured if required
+</Accordion>
+
+<Accordion title="Code">
+  - [ ] Slicelet started in server initialization
+  - [ ] SliceKeyHandle created for every request
+  - [ ] Load reported via `handle.incrementLoadBy()`
+  - [ ] Handle always closed (use try/finally)
+  - [ ] Unassigned key requests handled gracefully
+  - [ ] SliceletListener implemented for debugging
+</Accordion>
+
+<Accordion title="Testing">
+  - [ ] Unit tests with `DicerTestEnvironment` passing
+  - [ ] Integration tests in staging passing
+  - [ ] Load testing shows balanced distribution
+  - [ ] Pod restart testing successful
+  - [ ] Assignment change handling verified
+  - [ ] Metrics dashboard created
+</Accordion>
+
+<Accordion title="Monitoring">
+  - [ ] Alerts configured for high unassigned key rate
+  - [ ] Alerts configured for Slicelet connection failures
+  - [ ] Dashboard shows load distribution
+  - [ ] Dashboard shows assignment update frequency
+  - [ ] On-call runbook created
+</Accordion>
+
+## Troubleshooting Tests
+
+<AccordionGroup>
+  <Accordion title="Test hangs waiting for assignment">
+    **Cause:** Slicelet not connecting to test Assigner
+    
+    **Solution:**
+    - Check `env.getConnectionConfigForNewSlicelet` is passed correctly
+    - Verify target name matches test configuration
+    - Ensure `env.stop()` is called after previous test
+  </Accordion>
+  
+  <Accordion title="Clerk.getStubForKey returns None">
+    **Cause:** Assignment not propagated to Clerk
+    
+    **Solution:**
+    - Wait for `clerk.ready` future to complete
+    - In frozen mode, use `env.hasReceivedAtLeast(handle, clerk)`
+    - Check SliceKey hash function matches server
+  </Accordion>
+  
+  <Accordion title="Staging deployment: pods CrashLoopBackOff">
+    **Cause:** Missing environment variables or config
+    
+    **Solution:**
+    - Check pod logs: `kubectl logs -n <namespace> <pod>`
+    - Verify environment variables: `kubectl exec <pod> -- env`
+    - Confirm ConfigMap exists: `kubectl get configmap -n <namespace>`
+    - Check Assigner reachability: `kubectl exec <pod> -- nc -zv <assigner-host> 24500`
+  </Accordion>
+</AccordionGroup>
+
+## Example Test Suite
+
+Complete test suite example:
+
+```scala DicerIntegrationSuite.scala
+class DicerIntegrationSuite extends DatabricksTest {
+  private val env = DicerTestEnvironment.create()
+  
+  override def afterAll(): Unit = {
+    env.stop()
+    super.afterAll()
+  }
+  
+  test("Basic key routing") {
+    val target = Target("basic_routing")
+    val slicelet = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+    slicelet.start(8080, None)
+    
+    val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet))
+    Await.result(clerk.ready, 10.seconds)
+    
+    val key = toSliceKey(42)
+    clerk.getStubForKey(key) should not be empty
+    
+    clerk.forTest.stop()
+    slicelet.forTest.stop()
+  }
+  
+  test("Load reporting") {
+    val target = Target("load_reporting")
+    val slicelet = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+    slicelet.start(8080, None)
+    
+    val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet))
+    Await.result(clerk.ready, 10.seconds)
+    
+    // Send requests with load
+    (0 until 100).foreach { i =>
+      val key = toSliceKey(i)
+      clerk.getStubForKey(key).foreach { stub =>
+        // Simulate request handling
+        val handle = slicelet.createHandle(key)
+        handle.incrementLoadBy(100)
+        handle.close()
+      }
+    }
+    
+    // Verify load reported
+    val totalLoad = env.getTotalAttributedLoad(target)
+    totalLoad should be (10000.0 +- 100.0)
+    
+    clerk.forTest.stop()
+    slicelet.forTest.stop()
+  }
+  
+  test("Assignment freeze and unfreeze") {
+    val target = Target("freeze_unfreeze")
+    val slicelet1 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+    val slicelet2 = createSlicelet(target, env.getConnectionConfigForNewSlicelet)
+    
+    slicelet1.start(8080, None)
+    slicelet2.start(8081, None)
+    
+    val clerk = createClerk(target, env.getConnectionConfigForNewClerk(slicelet1))
+    Await.result(clerk.ready, 10.seconds)
+    
+    val key = toSliceKey(42)
+    
+    // Freeze: assign key to slicelet1
+    val assignment = env.newAssignmentBuilder().add(key, slicelet1).build()
+    val handle = env.setAndFreezeAssignment(target, assignment)
+    
+    TestUtils.awaitCondition(10.seconds) {
+      env.hasReceivedAtLeast(handle, clerk)
+    }
+    
+    // Verify frozen assignment
+    clerk.getStubForKey(key).isDefined shouldBe true
+    
+    // Unfreeze: let Dicer manage assignments
+    Await.result(env.unfreezeAssignment(target), 10.seconds)
+    
+    // Dicer may reassign, but key should still be assigned somewhere
+    Thread.sleep(5000)
+    clerk.getStubForKey(key).isDefined shouldBe true
+    
+    clerk.forTest.stop()
+    slicelet1.forTest.stop()
+    slicelet2.forTest.stop()
+  }
+}
+```
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Architecture" icon="sitemap" href="/concepts/architecture">
+    Understand Dicer's architecture
+  </Card>
+  <Card title="Configuration" icon="gear" href="/integration/configuration">
+    Review configuration options
+  </Card>
+</CardGroup>

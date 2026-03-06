@@ -1,0 +1,288 @@
+---
+title: Monitoring
+description: Monitor Dicer services and track key metrics for performance and health
+---
+
+## Overview
+
+Monitoring your Dicer deployment is essential for maintaining service health, detecting issues early, and ensuring optimal performance. Dicer provides built-in observability through metrics, logs, and a dedicated info service.
+
+## Info Service
+
+Every Dicer component (Assigner, Slicelet, and Clerk) exposes an info service on **port 7777** that provides real-time visibility into the system state.
+
+### Accessing the Info Service
+
+The info service provides an HTML interface for inspecting Dicer's internal state:
+
+```bash
+# Port forward to the Dicer Assigner
+kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+```
+
+Then open http://localhost:7777 in your browser.
+
+### Available Information
+
+- **Admin Debug Page**: Click "Admin Debug" from the home page to view:
+  - Current assignment state
+  - Slice assignments and ranges
+  - Server IP addresses in the assignment
+  - Real-time load distribution
+  - Pod health status
+
+- **Assignment Details**: Expand the Assignment on the Assignment Information page to see:
+  - Full slice-to-resource mapping
+  - SliceKey ranges for each slice
+  - Replication status
+  - Load per slice
+
+### Monitoring Different Components
+
+<Tabs>
+  <Tab title="Assigner">
+    ```bash
+    kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+    ```
+    View global assignment state, all registered targets, and health of all pods.
+  </Tab>
+  <Tab title="Demo Server">
+    ```bash
+    kubectl port-forward -n demo-server deployment/demo-server 7777:7777
+    ```
+    View local slice assignments, cache state, and per-key load reporting.
+  </Tab>
+  <Tab title="Demo Client">
+    ```bash
+    kubectl port-forward -n demo-client deployment/demo-client 7777:7777
+    ```
+    View cached assignments and routing decisions.
+  </Tab>
+</Tabs>
+
+## Key Metrics to Monitor
+
+### Service Health Metrics
+
+<AccordionGroup>
+  <Accordion title="Pod Readiness">
+    Monitor pod readiness status to ensure all components are healthy:
+    
+    ```bash
+    kubectl get pods -n dicer-assigner
+    kubectl get pods -n <your-service-namespace>
+    ```
+    
+    All pods should show `STATUS=Running` and `READY=1/1`.
+  </Accordion>
+
+  <Accordion title="Assignment Updates">
+    Track how frequently assignments change:
+    
+    - Normal: Assignment updates every 60 seconds during load shifts
+    - Alert: Frequent updates may indicate instability or thrashing
+    
+    Check server logs for "Added slices" and "Removed slices" messages.
+  </Accordion>
+
+  <Accordion title="Heartbeat Health">
+    Dicer Assigner monitors Slicelet health via heartbeats:
+    
+    - Health timeout: **30 seconds**
+    - If a pod doesn't respond within 30s, it's considered unhealthy
+    - Assigner will remove dead pods from assignment automatically
+  </Accordion>
+</AccordionGroup>
+
+### Load Balancing Metrics
+
+<CardGroup cols={2}>
+  <Card title="Load Per Pod" icon="gauge-high">
+    Monitor the load distribution across pods:
+    
+    - Check that no pod exceeds `max_load_hint`
+    - Verify load stays within `imbalance_tolerance_hint`
+    - Watch for hot key isolation events
+  </Card>
+
+  <Card title="Misdirected Requests" icon="route">
+    Track requests sent to the wrong pod:
+    
+    - Some misdirection is normal due to eventual consistency
+    - High percentages indicate misconfiguration
+    - Set up alerts for misdirection rates > 5%
+  </Card>
+
+  <Card title="Key Movement" icon="arrows-spin">
+    Monitor slice reassignments:
+    
+    - Frequent during rolling restarts (expected)
+    - Minimal during steady state
+    - Triggered by load imbalance
+  </Card>
+
+  <Card title="Hot Key Detection" icon="fire">
+    Watch for hot key events:
+    
+    - Dicer isolates hot keys to dedicated slices
+    - May replicate extremely hot keys across pods
+    - Check logs for hot key isolation messages
+  </Card>
+</CardGroup>
+
+### Performance Metrics
+
+```bash
+# Watch server logs for latency information
+kubectl logs -n <namespace> -l app=<your-app> --tail=50 -f
+
+# Monitor client request patterns
+kubectl logs -n <client-namespace> -l app=<client-app> --tail=20 -f
+```
+
+**Key performance indicators:**
+
+- Request latency (p50, p99)
+- Cache hit rates (for caching use cases)
+- Database load reduction
+- Network overhead
+
+## Logging
+
+### Accessing Logs
+
+<CodeGroup>
+```bash Assigner Logs
+kubectl logs -n dicer-assigner -l app=dicer-assigner -f
+```
+
+```bash Server Logs
+kubectl logs -n <namespace> -l app=<your-app> -f
+```
+
+```bash Client Logs
+kubectl logs -n <namespace> -l app=<client-app> -f
+```
+</CodeGroup>
+
+### Log Files on Pods
+
+You can also access log files directly inside pods:
+
+```bash
+# Exec into a pod
+kubectl exec -it -n <namespace> deploy/<deployment-name> -- bash
+
+# View the service log
+cat /service.log
+tail -f /service.log
+```
+
+### Important Log Events
+
+<Steps>
+  <Step title="Assignment Changes">
+    Look for "Added slices" and "Removed slices" messages in server logs:
+    
+    ```
+    Added slices: [Slice(start=abc, end=def)]
+    Removed slices: [Slice(start=xyz, end=zzz)]
+    ```
+  </Step>
+
+  <Step title="Pod Registration">
+    Watch for pods registering with the Assigner:
+    
+    ```
+    Slicelet registered with Assigner: pod=<pod-name>
+    ```
+  </Step>
+
+  <Step title="Termination Events">
+    Monitor graceful shutdown sequences:
+    
+    ```
+    Shutdown hook triggered, delaying for 30s
+    Slicelet notified Assigner of termination
+    ```
+  </Step>
+
+  <Step title="Load Reports">
+    Track load reporting activity:
+    
+    ```
+    Reporting load: key=<key> load=1000
+    ```
+  </Step>
+</Steps>
+
+## Alerting Recommendations
+
+Set up alerts for these critical conditions:
+
+<Warning>
+  **Critical Alerts**
+  
+  - Pod crash rate > 0 within 5 minutes
+  - Misdirected request rate > 10%
+  - Assignment watch failures
+  - Pods stuck in non-Ready state > 2 minutes
+</Warning>
+
+<Info>
+  **Warning Alerts**
+  
+  - Load imbalance > 2x `imbalance_tolerance_hint`
+  - Frequent assignment updates (> 5 per minute)
+  - High p99 latency increases
+  - Cache miss rate increases (for caching use cases)
+</Info>
+
+## Dashboards
+
+Create monitoring dashboards to visualize:
+
+1. **Assignment State Dashboard**
+   - Number of active pods per target
+   - Slice distribution across pods
+   - Assignment update frequency
+
+2. **Load Distribution Dashboard**
+   - Load per pod over time
+   - Hot key events
+   - Key movement rates
+
+3. **Service Health Dashboard**
+   - Pod readiness status
+   - Heartbeat health
+   - Misdirected request rates
+   - Request latency (p50, p95, p99)
+
+## Best Practices
+
+<Check>
+  **Monitor continuously** - Use the info service during development and testing, but rely on metrics and alerts for production monitoring.
+</Check>
+
+<Check>
+  **Set up alerts early** - Configure alerting during initial deployment to catch issues before they impact users.
+</Check>
+
+<Check>
+  **Track load metrics** - Monitor that your `max_load_hint` configuration remains accurate as your system evolves.
+</Check>
+
+<Check>
+  **Review logs during incidents** - Dicer logs provide valuable context during troubleshooting and post-mortems.
+</Check>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Troubleshooting" icon="wrench" href="/operations/troubleshooting">
+    Learn how to debug and resolve common issues
+  </Card>
+  <Card title="Best Practices" icon="star" href="/operations/best-practices">
+    Follow operational best practices for running Dicer
+  </Card>
+</CardGroup>

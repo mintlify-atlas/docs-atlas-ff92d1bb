@@ -1,0 +1,284 @@
+---
+title: Slice
+description: A range of SliceKeys representing key assignment boundaries
+---
+
+## Overview
+
+`Slice` represents a range of `SliceKey`s in the form [lowInclusive .. highExclusive). Dicer uses Slices to define which keys are assigned to which resources (such as pods). A Slice contains all keys greater than or equal to `lowInclusive` and strictly less than `highExclusive`.
+
+## Class Definition
+
+```scala
+final class Slice(val lowInclusive: SliceKey, val highExclusive: HighSliceKey) 
+  extends Ordered[Slice]
+```
+
+<Note>
+  The constructor requires that `lowInclusive < highExclusive`. There is no representation of an empty Slice.
+</Note>
+
+### Properties
+
+<ParamField path="lowInclusive" type="SliceKey">
+  The inclusive lower bound for the Slice. All keys in this Slice are greater than or equal to this value.
+</ParamField>
+
+<ParamField path="highExclusive" type="HighSliceKey">
+  The exclusive upper bound for the Slice. All keys in this Slice are strictly less than this value. May be `InfinitySliceKey` for open-ended Slices.
+</ParamField>
+
+## Factory Methods
+
+### Slice.apply
+
+Creates a closed-open Slice containing all keys where `lowInclusive <= key < highExclusive`.
+
+```scala
+def apply(lowInclusive: SliceKey, highExclusive: HighSliceKey): Slice
+```
+
+<ParamField path="lowInclusive" type="SliceKey" required>
+  The inclusive lower bound of the Slice.
+</ParamField>
+
+<ParamField path="highExclusive" type="HighSliceKey" required>
+  The exclusive upper bound of the Slice. Can be a finite `SliceKey` or `InfinitySliceKey`.
+</ParamField>
+
+**Example:**
+
+```scala
+import com.databricks.dicer.external.{Slice, SliceKey}
+
+val key1 = SliceKey("A", hashFunction)
+val key2 = SliceKey("B", hashFunction)
+
+// Creates a Slice [A .. B)
+val slice = Slice(key1, key2)
+```
+
+### Slice.atLeast
+
+Creates an open-ended Slice containing all keys where `lowInclusive <= key`.
+
+```scala
+def atLeast(lowInclusive: SliceKey): Slice
+```
+
+<ParamField path="lowInclusive" type="SliceKey" required>
+  The inclusive lower bound of the Slice. The upper bound is implicitly `InfinitySliceKey`.
+</ParamField>
+
+**Example:**
+
+```scala
+import com.databricks.dicer.external.{Slice, SliceKey}
+
+val keyM = SliceKey("M", hashFunction)
+
+// Creates a Slice [M .. ∞)
+val openEndedSlice = Slice.atLeast(keyM)
+println(openEndedSlice) // prints: [M .. ∞)
+```
+
+### Slice.FULL
+
+A Slice containing all possible keys.
+
+```scala
+val FULL: Slice
+```
+
+Equivalent to `Slice(SliceKey.MIN, InfinitySliceKey)`.
+
+**Example:**
+
+```scala
+import com.databricks.dicer.external.Slice
+
+val fullSlice = Slice.FULL
+// Contains all keys: [0x0000000000000000 .. ∞)
+```
+
+## Methods
+
+### contains (SliceKey)
+
+Checks whether a given `SliceKey` is contained in this Slice.
+
+```scala
+def contains(key: SliceKey): Boolean
+```
+
+<ParamField path="key" type="SliceKey" required>
+  The key to check for containment.
+</ParamField>
+
+**Returns:** `true` if `lowInclusive <= key < highExclusive`, `false` otherwise.
+
+**Example:**
+
+```scala
+val keyA = SliceKey("A", hashFunction)
+val keyB = SliceKey("B", hashFunction)
+val keyC = SliceKey("C", hashFunction)
+
+val slice = Slice(keyA, keyC) // [A .. C)
+
+println(slice.contains(keyA)) // true
+println(slice.contains(keyB)) // true
+println(slice.contains(keyC)) // false (exclusive upper bound)
+```
+
+### contains (Slice)
+
+Checks whether a given Slice is fully contained within this Slice.
+
+```scala
+def contains(slice: Slice): Boolean
+```
+
+<ParamField path="slice" type="Slice" required>
+  The Slice to check for containment.
+</ParamField>
+
+**Returns:** `true` if the given slice's range is entirely within this Slice's range.
+
+**Example:**
+
+```scala
+val keyA = SliceKey("A", hashFunction)
+val keyB = SliceKey("B", hashFunction)
+val keyD = SliceKey("D", hashFunction)
+
+val outerSlice = Slice(keyA, keyD) // [A .. D)
+val innerSlice = Slice(keyA, keyB) // [A .. B)
+
+println(outerSlice.contains(innerSlice)) // true
+println(innerSlice.contains(outerSlice)) // false
+```
+
+### compare
+
+Compares this Slice to another by `lowInclusive` first, then by `highExclusive`.
+
+```scala
+override def compare(other: Slice): Int
+```
+
+<ParamField path="other" type="Slice" required>
+  The Slice to compare against.
+</ParamField>
+
+**Returns:** Negative if this < other, zero if equal, positive if this > other.
+
+### equals and hashCode
+
+Standard equality and hashing implementations for use in collections.
+
+```scala
+override def equals(obj: Any): Boolean
+override def hashCode(): Int
+```
+
+### toString
+
+Returns a human-readable string representation of the Slice in the format `[low .. high)`.
+
+```scala
+override def toString: String
+```
+
+**Example:**
+
+```scala
+val slice = Slice(SliceKey.MIN, InfinitySliceKey)
+println(slice) // prints: [0x0000000000000000 .. ∞)
+```
+
+## Usage Examples
+
+### Basic Slice Creation
+
+```scala
+import com.databricks.dicer.external.{InfinitySliceKey, Slice, SliceKey}
+
+// Create specific range
+val key1 = SliceKey("user-100", hashFunction)
+val key2 = SliceKey("user-200", hashFunction)
+val slice1 = Slice(key1, key2)
+
+// Create open-ended range
+val slice2 = Slice.atLeast(key2)
+
+// Full keyspace
+val fullSlice = Slice.FULL
+```
+
+### Checking Key Assignment
+
+```scala
+import com.databricks.dicer.external.{Slice, SliceKey}
+
+def isKeyAssignedToServer(key: SliceKey, assignedSlices: Seq[Slice]): Boolean = {
+  assignedSlices.exists(_.contains(key))
+}
+
+val userKey = SliceKey("user-12345", hashFunction)
+val assigned = isKeyAssignedToServer(userKey, slicelet.assignedSlices)
+```
+
+### Working with Assignment Updates
+
+From the demo server:
+
+```scala
+import com.databricks.dicer.external.{InfinitySliceKey, Slice, SliceKey}
+import com.google.common.collect.{ImmutableRangeSet, Range}
+
+class DemoSliceletListener(slicelet: Slicelet) extends SliceletListener {
+  private var assignedRanges: ImmutableRangeSet[SliceKey] = 
+    ImmutableRangeSet.of[SliceKey]()
+
+  private def sliceToRange(slice: Slice): Range[SliceKey] = 
+    slice.highExclusive match {
+      case highExclusive: SliceKey => 
+        Range.closedOpen(slice.lowInclusive, highExclusive)
+      case InfinitySliceKey => 
+        Range.atLeast(slice.lowInclusive)
+    }
+
+  override def onAssignmentUpdated(): Unit = {
+    val assignedSlices: Seq[Slice] = slicelet.assignedSlices
+    val currentRanges = ImmutableRangeSet.copyOf(
+      asJavaIterable(assignedSlices.map(sliceToRange))
+    )
+    
+    // Compare with previous assignment
+    val removed = assignedRanges.difference(currentRanges)
+    val added = currentRanges.difference(assignedRanges)
+    
+    logger.info(
+      s"Assignment updated - Added: $added, Removed: $removed. " +
+      s"Currently assigned ${assignedSlices.size} slices."
+    )
+    
+    assignedRanges = currentRanges
+  }
+}
+```
+
+## Validation
+
+The Slice constructor validates that `lowInclusive < highExclusive` and throws `IllegalArgumentException` if this requirement is not met:
+
+```scala
+require(
+  lowInclusive < highExclusive,
+  s"Low key must be less than high key: " +
+  s"${lowInclusive.toDetailedDebugString} >= ${highExclusive.toDetailedDebugString}"
+)
+```
+
+This ensures that Slices always represent non-empty ranges.

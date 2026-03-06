@@ -1,0 +1,234 @@
+---
+title: SliceKey
+description: Immutable byte sequence representation for key-based routing
+---
+
+## Overview
+
+`SliceKey` is a representation of an immutable sequence of bytes used for key-based routing in Dicer. Slice keys are derived from application keys using a `SliceKeyFunction`, and Dicer assigns ranges of SliceKeys (called Slices) to resources like pods.
+
+## Class Definition
+
+```scala
+final class SliceKey private (val bytes: ByteString) 
+  extends AnyRef with HighSliceKey
+```
+
+### Properties
+
+<ParamField path="bytes" type="ByteString">
+  The immutable sequence of bytes representing this SliceKey.
+</ParamField>
+
+<Note>
+  The constructor is private. SliceKeys must be created using the factory methods in the companion object.
+</Note>
+
+## Factory Methods
+
+### SliceKey.apply (with byte array)
+
+Creates a SliceKey by applying a `SliceKeyFunction` to an application key.
+
+```scala
+def apply(applicationKey: Array[Byte], function: SliceKeyFunction): SliceKey
+```
+
+<ParamField path="applicationKey" type="Array[Byte]" required>
+  The application key as a byte array.
+</ParamField>
+
+<ParamField path="function" type="SliceKeyFunction" required>
+  The function to transform the application key into a SliceKey.
+</ParamField>
+
+**Example:**
+
+```scala
+import com.google.common.primitives.Ints
+import com.databricks.dicer.external.{SliceKey, SliceKeyFunction}
+
+object IntKeyHashFunction extends SliceKeyFunction {
+  override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+    Hashing.farmHashFingerprint64().hashBytes(applicationKey).asBytes
+  }
+}
+
+def toSliceKey(key: Int): SliceKey = {
+  val keyBytes: Array[Byte] = Ints.toByteArray(key)
+  SliceKey(keyBytes, IntKeyHashFunction)
+}
+```
+
+### SliceKey.apply (with String)
+
+Creates a SliceKey by applying a `SliceKeyFunction` to the UTF-8 representation of a string.
+
+```scala
+def apply(applicationKey: String, function: SliceKeyFunction): SliceKey
+```
+
+<ParamField path="applicationKey" type="String" required>
+  The application key as a string (will be converted to UTF-8 bytes).
+</ParamField>
+
+<ParamField path="function" type="SliceKeyFunction" required>
+  The function to transform the application key into a SliceKey.
+</ParamField>
+
+**Example:**
+
+```scala
+val sliceKey = SliceKey("user-12345", IntKeyHashFunction)
+```
+
+### SliceKey.MIN
+
+The minimum SliceKey value (empty byte string).
+
+```scala
+val MIN: SliceKey
+```
+
+**Example:**
+
+```scala
+import com.databricks.dicer.external.SliceKey
+
+val minKey = SliceKey.MIN // Empty SliceKey, represents the minimum value
+```
+
+## Methods
+
+### compare
+
+Compares this SliceKey with another SliceKey or HighSliceKey.
+
+```scala
+def compare(that: SliceKey): Int
+def compare(that: HighSliceKey): Int
+```
+
+<ParamField path="that" type="SliceKey | HighSliceKey" required>
+  The SliceKey or HighSliceKey to compare against.
+</ParamField>
+
+**Returns:** Negative if this < that, zero if equal, positive if this > that.
+
+The comparison is optimized using an 8-byte prefix for efficiency, falling back to full lexicographical byte comparison only when necessary.
+
+### equals and hashCode
+
+Standard equality and hashing implementations for use in collections.
+
+```scala
+override def equals(obj: Any): Boolean
+override def hashCode(): Int
+```
+
+### toString
+
+Returns a human-readable representation of the SliceKey.
+
+```scala
+override def toString: String
+```
+
+Keys of length 8 (assumed to be 64-bit fingerprints) are printed as hex-encoded unsigned 64-bit integers:
+
+```scala
+val key = SliceKey(Array[Byte](0, 0, 0, 0, 0, 0, 0, 42), identityFunction)
+println(key) // prints: 0x000000000000002a
+```
+
+### isFinite and asFinite
+
+Methods from the `HighSliceKey` trait.
+
+```scala
+override def isFinite: Boolean // Always returns true
+override def asFinite: SliceKey // Returns this
+```
+
+## SliceKeyFunction
+
+`SliceKeyFunction` is a trait for transforming application keys to SliceKeys.
+
+```scala
+trait SliceKeyFunction {
+  def apply(applicationKey: Array[Byte]): Array[Byte]
+}
+```
+
+### Recommended Implementation
+
+At present, customers must use a function that fingerprints all application keys such that the corresponding SliceKeys are uniformly distributed. Here's the recommended implementation using FarmHash Fingerprint64:
+
+```scala
+import com.google.common.hash.Hashing
+
+object Fingerprint extends SliceKeyFunction {
+  override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+    Hashing.farmHashFingerprint64().hashBytes(applicationKey).asBytes
+  }
+}
+```
+
+<Warning>
+  Use a high-quality fingerprint function (like FarmHash) to ensure uniform distribution across the key space. This is critical for load balancing.
+</Warning>
+
+## HighSliceKey
+
+`HighSliceKey` is a sealed trait implemented by both `SliceKey` and the sentinel `InfinitySliceKey` object.
+
+```scala
+sealed trait HighSliceKey extends Ordered[HighSliceKey] {
+  def isFinite: Boolean
+  def asFinite: SliceKey
+  private[dicer] def toDetailedDebugString: String
+}
+```
+
+### InfinitySliceKey
+
+`InfinitySliceKey` is a sentinel value that sorts after all `SliceKey` values, used for open-ended Slices.
+
+```scala
+object InfinitySliceKey extends HighSliceKey
+```
+
+**Example:**
+
+```scala
+import com.databricks.dicer.external.{InfinitySliceKey, Slice, SliceKey}
+
+// Create a Slice containing all keys >= MIN
+val openEndedSlice = Slice(SliceKey.MIN, InfinitySliceKey)
+println(openEndedSlice) // prints: [0x0000000000000000 .. ∞)
+```
+
+## Ordering
+
+An implicit `Ordering[SliceKey]` is provided for convenience:
+
+```scala
+implicit val ORDERING: Ordering[SliceKey]
+```
+
+This allows SliceKeys to be sorted naturally:
+
+```scala
+val keys: Seq[SliceKey] = ...
+val sortedKeys = keys.sorted // Uses SliceKey.ORDERING implicitly
+```
+
+## Performance Optimizations
+
+SliceKey uses several optimizations for efficient comparison:
+
+1. **8-byte prefix caching**: The first 8 bytes are cached as a `Long` for fast comparison
+2. **Early termination**: If prefixes differ, full byte comparison is skipped
+3. **Length optimization**: For keys ≤ 8 bytes, only the prefix and length are compared
+
+These optimizations make SliceKey comparison significantly faster than naive byte-by-byte comparison.

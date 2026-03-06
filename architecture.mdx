@@ -1,0 +1,730 @@
+---
+title: Architecture
+description: Understanding Dicer's components and how they work together
+---
+
+Dicer is a foundational infrastructure system for building sharded services. This page explains the core components, data model, and how they interact to provide automatic sharding with high availability and load balancing.
+
+## System Overview
+
+Dicer consists of three main components:
+
+```
+┌─────────────────────────────────────────────────────────┐
+│                    Application Layer                     │
+├──────────────────────┬──────────────────────────────────┤
+│   Client Service     │     Target Service (Sharded)    │
+│   ┌─────────────┐    │    ┌──────────┐  ┌──────────┐  │
+│   │   Clerk     │────┼───▶│ Slicelet │  │ Slicelet │  │
+│   └─────────────┘    │    └──────────┘  └──────────┘  │
+└──────────────────────┴─────────┬───────────────┬───────┘
+                                 │               │
+                         Reports │               │ Reports
+                         health  │               │ health
+                         & load  │               │ & load
+                                 ▼               ▼
+                        ┌─────────────────────────┐
+                        │   Dicer Assigner        │
+                        │   (Control Plane)       │
+                        │                         │
+                        │  • Generates assignments│
+                        │  • Monitors health      │
+                        │  • Balances load        │
+                        │  • Streams updates      │
+                        └─────────────────────────┘
+```
+
+### Component Responsibilities
+
+<CardGroup cols={3}>
+  <Card title="Assigner" icon="server">
+    Central control plane that:
+    - Gathers signals from Slicelets
+    - Generates optimal assignments
+    - Distributes assignments to clients
+    - Multi-tenant across targets
+  </Card>
+  
+  <Card title="Slicelet" icon="cubes">
+    Server-side library that:
+    - Caches assignments locally
+    - Reports health and load
+    - Notifies app of slice changes
+    - Serves assignments to Clerks
+  </Card>
+  
+  <Card title="Clerk" icon="route">
+    Client-side library that:
+    - Routes requests to correct server
+    - Caches assignments locally
+    - Fast key-to-server lookup
+    - Handles connection pooling
+  </Card>
+</CardGroup>
+
+## Data Model
+
+### Core Concepts
+
+Dicer's data model is designed to scale to billions of keys by operating on key ranges rather than individual keys.
+
+<Steps>
+  <Step title="Target">
+    A **Target** is a string identifier for your sharded application (e.g., `"demo-cache-app"`).
+
+    ```scala
+    val target = Target("demo-cache-app")
+    ```
+
+    Targets are used in:
+    - Configuration files
+    - Metrics labels
+    - Assignment identification
+  </Step>
+
+  <Step title="SliceKey">
+    A **SliceKey** is the representation of an application key to Dicer. Applications must hash their keys to create SliceKeys:
+
+    ```scala
+    // Example from demo: hash integer keys with FarmHash
+    def toSliceKey(key: Int): SliceKey = {
+      val keyBytes: Array[Byte] = Ints.toByteArray(key)
+      SliceKey(keyBytes, IntKeyHashFunction)
+    }
+
+    object IntKeyHashFunction extends SliceKeyFunction {
+      override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+        Hashing.farmHashFingerprint64().hashBytes(applicationKey).asBytes
+      }
+    }
+    ```
+
+    <Info>
+      **Critical**: Clients and servers must use the **exact same** hash function to generate SliceKeys.
+    </Info>
+
+    SliceKeys should use high-quality hash functions (like FarmHash) to evenly distribute keys across the keyspace.
+  </Step>
+
+  <Step title="Slice">
+    A **Slice** is a contiguous range of the SliceKey space. Dicer partitions the entire keyspace into non-overlapping slices:
+
+    ```
+    SliceKey Space:  [0x00...00 ──────────────────────────── 0xFF...FF]
+                      ├────────┤├─────┤├──────────┤├────────┤
+                      Slice 1  Slice 2  Slice 3    Slice 4
+    ```
+
+    Each slice has:
+    - `lowInclusive`: Starting SliceKey (inclusive)
+    - `highExclusive`: Ending SliceKey (exclusive) or infinity
+
+    From the demo server:
+    ```scala
+    private def sliceToRange(slice: Slice): Range[SliceKey] = {
+      slice.highExclusive match {
+        case highExclusive: SliceKey => 
+          Range.closedOpen(slice.lowInclusive, highExclusive)
+        case InfinitySliceKey => 
+          Range.atLeast(slice.lowInclusive)
+      }
+    }
+    ```
+  </Step>
+
+  <Step title="Resource">
+    A **Resource** is an entity that can serve slices. Currently, this is always a Kubernetes pod, identified by:
+    - Pod IP address
+    - Pod UID
+    - Cluster URI (location)
+
+    Environment variables required:
+    ```yaml
+    env:
+      - name: POD_IP
+        valueFrom:
+          fieldRef:
+            fieldPath: status.podIP
+      - name: POD_UID
+        valueFrom:
+          fieldRef:
+            fieldPath: metadata.uid
+      - name: LOCATION
+        value: "kubernetes-cluster:prod/aws/public/us-west-2/compute/01"
+    ```
+  </Step>
+
+  <Step title="Assignment">
+    An **Assignment** is a complete mapping of slices to resources. Key properties:
+
+    - **Complete coverage**: All slices together cover the entire keyspace from `0x00...00` to infinity
+    - **Non-overlapping**: No two slices overlap (except during brief transitions)
+    - **Versioned**: Each assignment has a generation number for ordering
+
+    ```
+    Assignment Generation 42:
+    ┌──────────────────────────────────────────┐
+    │ Slice [0x00..0x40) → Pod 10.244.0.5:8080 │
+    │ Slice [0x40..0x80) → Pod 10.244.0.6:8080 │
+    │ Slice [0x80..0xFF) → Pod 10.244.0.5:8080 │
+    │ Slice [0xFF..∞)    → Pod 10.244.0.6:8080 │
+    └──────────────────────────────────────────┘
+    ```
+  </Step>
+</Steps>
+
+### Assignment Example
+
+<img src="/images/dicer-assignment.png" alt="Dicer Assignment Diagram" />
+
+In this example:
+- The keyspace is divided into 5 slices
+- Green slices are assigned to Pod A
+- Blue slices are assigned to Pod B
+- The red slice (hot key) is replicated to both pods for load distribution
+
+## Component Deep Dive
+
+### Assigner: The Control Plane
+
+The Assigner is the brain of Dicer, running as a highly-available Kubernetes deployment.
+
+#### Key Responsibilities
+
+<AccordionGroup>
+  <Accordion title="Signal Collection" icon="signal">
+    The Assigner continuously gathers signals from Slicelets:
+
+    - **Health signals**: Heartbeats every 10 seconds (configurable)
+    - **Load reports**: Per-slice load aggregated over 1-minute windows
+    - **Termination notices**: Graceful shutdown signals from Kubernetes
+
+    From `dicer/assigner/src/HealthWatcher.scala`:
+    ```scala
+    // Health monitoring with 30-second timeout
+    private def checkHealth(resource: ResourceId): Unit = {
+      val lastHeartbeat = healthStates.get(resource).lastHeartbeatTime
+      val age = clock.now() - lastHeartbeat
+      
+      if (age > healthTimeout) {
+        markResourceUnhealthy(resource)
+        triggerReassignment()
+      }
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Assignment Generation" icon="gears">
+    When signals indicate rebalancing is needed, the Assigner runs a sophisticated algorithm:
+
+    **Algorithm Phases** (from `dicer/assigner/algorithm/src/Algorithm.scala`):
+
+    1. **Constraint Phase**: Mark slices that must move (unhealthy pods, terminating pods)
+    2. **Deallocation Phase**: Remove slices from overloaded pods
+    3. **Split Phase**: Split hot slices that exceed load limits
+    4. **Placement Phase**: Assign homeless slices to underloaded pods
+    5. **Merge Phase**: Merge adjacent small slices to reduce overhead
+
+    The algorithm is **churn-sensitive**: it minimizes key movement to avoid disruption.
+
+    Configuration example:
+    ```protobuf
+    # target.proto
+    primary_rate_metric_config {
+      # Maximum load per pod (units match reported load)
+      max_load_hint: 30000
+      
+      # Tolerance for imbalance before rebalancing
+      # DEFAULT = 10% of max_load_hint
+      imbalance_tolerance_hint: DEFAULT
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Assignment Distribution" icon="share-nodes">
+    New assignments are streamed to clients using a watch-based protocol:
+
+    ```scala
+    // Pseudo-code from Assigner
+    def streamAssignment(target: Target, subscriber: Subscriber): Unit = {
+      val currentAssignment = store.getAssignment(target)
+      
+      // Send initial assignment
+      subscriber.send(currentAssignment)
+      
+      // Stream updates as they're generated
+      store.watchAssignment(target) { newAssignment =>
+        subscriber.send(newAssignment)
+      }
+    }
+    ```
+
+    **Distribution Path**:
+    1. Assigner → Slicelet (gRPC watch stream)
+    2. Slicelet caches locally
+    3. Clerk → Slicelet (on-demand or watch stream)
+    4. Clerk caches locally
+
+    <Tip>
+      The two-hop distribution (Assigner → Slicelet → Clerk) allows Clerks to get assignments even if the Assigner is temporarily unavailable.
+    </Tip>
+  </Accordion>
+
+  <Accordion title="Multi-Tenancy" icon="users">
+    A single Assigner instance can manage multiple targets:
+
+    - Each target has independent assignment generation
+    - Targets are isolated using separate execution contexts
+    - Configuration is per-target
+
+    From `dicer/assigner/src/Assigner.scala:80-95`:
+    ```scala
+    class Assigner(
+      assignerSecPool: SequentialExecutionContextPool,
+      // Each target gets its own sequential execution context
+      // to prevent interference between targets
+    ) {
+      // Per-target state
+      private val targetGenerators: Map[Target, AssignmentGenerator] = ...
+      private val targetHealthWatchers: Map[Target, HealthWatcher] = ...
+    }
+    ```
+  </Accordion>
+</AccordionGroup>
+
+### Slicelet: Server-Side Integration
+
+The Slicelet is a library integrated into your service's server pods.
+
+#### Integration Pattern
+
+From the demo server (`dicer/demo/src/server/DemoServerMain.scala:70-127`):
+
+```scala
+object DemoServerMain extends DatabricksMain {
+  override def wrappedMain(args: Array[String]): Unit = {
+    val conf = new DemoServerConf(project, rawConfig)
+    val target = Target("demo-cache-app")
+    
+    // 1. Create Slicelet
+    val slicelet = Slicelet(conf, target)
+    
+    // 2. Register listener for assignment changes
+    val listener = new DemoSliceletListener(slicelet)
+    
+    // 3. Start gRPC server for application requests
+    val server = buildGrpcServer(slicelet)
+    server.start()
+    
+    // 4. Register shutdown hook for zero downtime
+    ShutdownHookManager.addShutdownHook {
+      // Wait 30s for Dicer to reassign keys away
+      Thread.sleep(30000)
+      server.shutdown()
+    }
+    
+    // 5. Start Slicelet (connects to Assigner)
+    slicelet.start(SERVER_PORT, Some(listener))
+  }
+}
+```
+
+#### Request Handling
+
+Every request should check assignment and report load:
+
+```scala
+class DemoServiceImpl(slicelet: Slicelet) {
+  override def getValue(request: GetValueRequestP): Future[GetValueResponseP] = {
+    val key = request.getKey
+    val sliceKey = DemoCommon.toSliceKey(key)
+    
+    // Create handle for this request
+    val handle: SliceKeyHandle = slicelet.createHandle(sliceKey)
+    try {
+      // Check if this server owns the key
+      if (!handle.isAssignedContinuously) {
+        // Log warning - may be stale assignment
+        // In production, emit metric for alerting
+        logger.warn(s"Key $key not assigned to this server")
+      }
+      
+      // Report load to Dicer for balancing decisions
+      // Units are application-defined (should match max_load_hint)
+      handle.incrementLoadBy(100)
+      
+      // Serve the request
+      val value = cache.getIfPresent(key)
+      Future.successful(GetValueResponseP(value = value))
+    } finally {
+      handle.close()  // Must always close handle
+    }
+  }
+}
+```
+
+<Warning>
+  **Always close SliceKeyHandle**: Use try-finally or Scala's `Using.resource` to ensure handles are closed. Unclosed handles leak memory.
+</Warning>
+
+#### Assignment Listener
+
+Implement `SliceletListener` to react to assignment changes:
+
+```scala
+class DemoSliceletListener(slicelet: Slicelet) extends SliceletListener {
+  private var assignedRanges: ImmutableRangeSet[SliceKey] = ...
+  
+  override def onAssignmentUpdated(): Unit = {
+    val newSlices = slicelet.assignedSlices
+    val newRanges = convertToRanges(newSlices)
+    
+    val added = newRanges.difference(assignedRanges)
+    val removed = assignedRanges.difference(newRanges)
+    
+    logger.info(s"Assignment updated - Added: $added, Removed: $removed")
+    
+    // Optional: trigger cache warming, cleanup, etc.
+    warmCacheForSlices(added)
+    evictCacheForSlices(removed)
+    
+    assignedRanges = newRanges
+  }
+}
+```
+
+### Clerk: Client-Side Routing
+
+The Clerk is a library integrated into services that call your sharded service.
+
+#### Integration Pattern
+
+From the demo client (`dicer/demo/src/client/DemoClientMain.scala:68-112`):
+
+```scala
+object DemoClientMain extends DatabricksMain {
+  override def wrappedMain(args: Array[String]): Unit = {
+    val conf = new DemoClientConf(project, rawConfig)
+    val target = Target("demo-cache-app")
+    
+    // Slicelet hostname (ClusterIP service)
+    val sliceletHost = sys.env("SLICELET_HOST")
+    
+    // Stub factory: creates gRPC stub for each server
+    val stubFactory = { address: ResourceAddress =>
+      val uri = address.uri
+      val channel = Grpc.newChannelBuilderForAddress(
+        uri.getHost, 
+        uri.getPort,
+        InsecureChannelCredentials.create()
+      ).build()
+      DemoServiceGrpc.stub(channel)
+    }
+    
+    // Create Clerk
+    val clerk = Clerk.create(conf, target, sliceletHost, stubFactory)
+    
+    // Wait for initial assignment (optional but recommended)
+    Await.result(clerk.ready, 60.seconds)
+    
+    // Now ready to route requests!
+    sendRequests(clerk)
+  }
+}
+```
+
+#### Routing Requests
+
+```scala
+def sendRequest(clerk: Clerk[DemoServiceGrpc.DemoServiceStub], key: Int): Unit = {
+  val sliceKey = DemoCommon.toSliceKey(key)
+  
+  // Get stub for the server that owns this key
+  clerk.getStubForKey(sliceKey) match {
+    case Some(stub) =>
+      // Route request to the correct server
+      val response = Await.result(stub.getValue(GetValueRequestP(key)), 5.seconds)
+      logger.info(s"Got value: ${response.value}")
+      
+    case None =>
+      // No server available for this key
+      // This can happen during initialization or total outage
+      logger.error(s"No server available for key $key")
+  }
+}
+```
+
+<Note>
+  **Thread Safety**: Clerks are thread-safe and should be shared across threads. Do not create a Clerk per request—each Clerk maintains gRPC channels and consumes resources.
+</Note>
+
+## Request Flow Example
+
+Let's trace a request for key `42` through the system:
+
+<Steps>
+  <Step title="Client initiates request">
+    ```scala
+    val sliceKey = DemoCommon.toSliceKey(42)  // Hash: 0x7A3B...
+    val stub = clerk.getStubForKey(sliceKey)  // Lookup in cached assignment
+    ```
+
+    The Clerk looks up `0x7A3B...` in its locally cached assignment:
+    ```
+    Assignment (generation 42):
+    [0x0000..0x8000) → Server A (10.244.0.5:8080)
+    [0x8000..∞)      → Server B (10.244.0.6:8080)
+    ```
+
+    Result: Key `42` (SliceKey `0x7A3B...`) belongs to Server A.
+  </Step>
+
+  <Step title="Request routed to Server A">
+    ```scala
+    stub.getValue(GetValueRequestP(key = 42))
+    ```
+
+    gRPC call sent to `10.244.0.5:8080`.
+  </Step>
+
+  <Step title="Server A processes request">
+    ```scala
+    val handle = slicelet.createHandle(sliceKey)
+    if (!handle.isAssignedContinuously) {
+      // Not assigned - may be stale client assignment
+    }
+    handle.incrementLoadBy(100)  // Report load
+    val value = cache.get(42)
+    handle.close()
+    ```
+
+    Server A:
+    1. Checks it owns the key (it does)
+    2. Reports load of 100 units to its Slicelet
+    3. Fetches from cache
+    4. Returns response
+  </Step>
+
+  <Step title="Load reported to Assigner">
+    Asynchronously (off critical path), Server A's Slicelet:
+    1. Aggregates load over 1-minute window
+    2. Sends load report to Assigner
+
+    ```scala
+    // Simplified
+    slicelet.reportLoad(Map(
+      Slice(0x0000, 0x8000) -> 125000  // units over last minute
+    ))
+    ```
+  </Step>
+
+  <Step title="Assigner rebalances if needed">
+    If Server A becomes overloaded, the Assigner:
+    1. Runs assignment algorithm
+    2. Generates new assignment (e.g., split slice)
+    3. Streams to all Slicelets and Clerks
+
+    ```
+    New Assignment (generation 43):
+    [0x0000..0x4000) → Server A
+    [0x4000..0x8000) → Server B  ← Moved from A to B
+    [0x8000..∞)      → Server B
+    ```
+  </Step>
+</Steps>
+
+## Key Features Explained
+
+### Zero Downtime During Restarts
+
+Dicer achieves zero downtime for planned restarts (rolling updates, scaling down) by:
+
+1. **Kubernetes signals termination** with `SIGTERM` and grace period (default 30s)
+2. **Slicelet detects shutdown** via shutdown hook
+3. **Slicelet notifies Assigner** immediately
+4. **Assigner generates new assignment** without the terminating pod
+5. **New assignment propagates** to all clients
+6. **Server waits** for propagation (e.g., 30s) before stopping
+
+```scala
+// From demo server
+ShutdownHookManager.addShutdownHook {
+  logger.info("Shutting down - waiting for Dicer reassignment")
+  
+  // Wait for: Slicelet notify → Assigner reassign → Clerk update
+  Thread.sleep(30000)
+  
+  // Now safe to stop accepting requests
+  server.shutdown()
+  server.awaitTermination(15, TimeUnit.SECONDS)
+}
+```
+
+<Tip>
+  **Configuration**: Set `terminationGracePeriodSeconds: 60` in your deployment to give Dicer enough time. See the [demo server deployment](https://github.com/databricks/dicer/blob/main/dicer/demo/deploy/helm/demo-server/templates/deployment.yaml).
+</Tip>
+
+### Crash Detection
+
+For unplanned failures:
+
+1. **Slicelet stops sending heartbeats**
+2. **Assigner detects missing heartbeat** after timeout (default 30s)
+3. **Assigner marks resource unhealthy**
+4. **Assigner generates assignment** without failed pod
+5. **Clients receive updated assignment** and reroute
+
+<Warning>
+  During crash scenarios, requests may fail for up to 30 seconds until the new assignment propagates. Clients should implement retries.
+</Warning>
+
+### Load Balancing
+
+Dicer continuously adjusts assignments based on reported load:
+
+**Example Scenario**:
+```
+Initial state:
+  Server A: 25,000 load/sec (slices 1, 2, 3)
+  Server B: 5,000 load/sec  (slice 4)
+  Max load: 30,000 load/sec
+  Imbalance tolerance: 3,000 (10%)
+```
+
+Load increases:
+```
+Server A: 32,000 load/sec ← Overloaded!
+Server B: 5,000 load/sec
+```
+
+Dicer rebalances:
+```
+Server A: 20,000 load/sec (slices 1, 2)
+Server B: 17,000 load/sec (slices 3, 4) ← Moved slice 3
+```
+
+### Hot Key Isolation
+
+When a single key becomes extremely hot:
+
+1. **Dicer detects hot key** from load reports
+2. **Splits slice** to isolate the hot key
+3. **Optionally replicates** to multiple pods for read-heavy scenarios
+
+```
+Before:
+[0x00..0x80) → Server A (total load: 35,000)
+  Key 0x42: 15,000 load ← Hot key!
+
+After split:
+[0x00..0x42) → Server A (load: 10,000)
+[0x42..0x43) → Server B (load: 15,000) ← Hot key isolated
+[0x43..0x80) → Server A (load: 10,000)
+
+After replication (for read-heavy):
+[0x42..0x43) → Server B AND Server C ← Replicated
+```
+
+<Info>
+  Asymmetric replication is currently being open-sourced and will be available in a future release.
+</Info>
+
+## Consistency Model
+
+Dicer favors **availability over consistency**:
+
+- Assignments are distributed with **eventual consistency**
+- During transitions, multiple servers may believe they own the same key
+- Servers should **serve misdirected requests** rather than reject them
+
+**Best Practice**: Log and monitor misdirected requests, but still serve them:
+
+```scala
+if (!handle.isAssignedContinuously) {
+  // Increment misdirected_requests metric for alerting
+  metrics.increment("misdirected_requests")
+  
+  // Still serve the request for availability
+  logger.warn(s"Serving misdirected request for key $key")
+}
+
+// Continue serving request...
+```
+
+<Tip>
+  Set up alerts if misdirected request percentage exceeds a threshold (e.g., 5%), which may indicate configuration issues.
+</Tip>
+
+## Scalability
+
+### How Many Keys?
+
+Dicer operates on **slices**, not individual keys:
+
+- **Billions of keys**: ✅ No problem
+- **Trillions of keys**: ✅ Still no problem
+
+The Assigner's load is proportional to:
+- Number of **pods** (not keys)
+- Number of **slices** (typically 10-100 per pod)
+
+### How Much QPS?
+
+Critical path operations are local lookups:
+
+- **Clerk.getStubForKey**: O(log n) lookup in cached assignment
+- **SliceKeyHandle.isAssigned**: O(1) check in Slicelet
+
+Load reports are **asynchronous** and **aggregated**, so QPS doesn't impact Assigner load.
+
+**Production Examples**:
+- Unity Catalog: Handles millions of QPS with Dicer
+- SQL Orchestration: 100,000+ QPS per pod
+
+## Failure Modes
+
+### Assigner Unavailable
+
+**Impact**: Assignments don't update
+
+- ✅ **Requests continue flowing** (clients use cached assignments)
+- ✅ **New clients can start** (Slicelets serve cached assignments)
+- ❌ **No rebalancing** on load changes
+- ❌ **No failover** for pod crashes
+
+The Assigner should run with multiple replicas for high availability.
+
+### Slicelet Unavailable
+
+**Impact**: Single pod is unreachable
+
+- ✅ **Other pods serve traffic** for their assigned slices
+- ✅ **Assigner detects failure** and reassigns (within 30s)
+- ❌ **Requests to failed pod fail** until reassignment
+
+### Clerk Disconnected
+
+**Impact**: Client can't receive assignment updates
+
+- ✅ **Requests continue** using cached assignment
+- ⚠️ **Stale assignments** may cause misdirected requests
+- ✅ **Servers still serve** misdirected requests
+
+Clerks automatically reconnect and fetch fresh assignments.
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Integrate Your Service" icon="plug" href="/integration/server-integration">
+    Step-by-step guide to add Dicer to your application
+  </Card>
+  <Card title="Configuration Reference" icon="sliders" href="/api/configuration/target-config">
+    Configure load balancing and behavior
+  </Card>
+  <Card title="Best Practices" icon="star" href="/operations/best-practices">
+    Production-tested patterns and recommendations
+  </Card>
+  <Card title="FAQ" icon="circle-question" href="/faq">
+    Common questions and answers
+  </Card>
+</CardGroup>

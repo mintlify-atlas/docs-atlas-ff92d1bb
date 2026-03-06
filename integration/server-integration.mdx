@@ -1,0 +1,373 @@
+---
+title: "Server Integration"
+description: "Integrate Slicelet into your server application"
+---
+
+## Overview
+
+To integrate Dicer into your server, you'll instantiate a **Slicelet** that:
+- Registers your server pods with Dicer
+- Receives key assignment updates
+- Reports load metrics for load balancing
+- Handles graceful shutdown during pod termination
+
+## Prerequisites
+
+<Check>
+  - Target configuration created in `dicer/external/config/`
+  - Server application built with Dicer external library
+  - Kubernetes environment variables configured
+</Check>
+
+## Integration Steps
+
+<Steps>
+  <Step title="Add Slicelet dependencies">
+    Add the Dicer external library to your build configuration:
+    
+    ```scala BUILD.bazel
+    scala_library(
+      name = "server",
+      srcs = glob(["*.scala"]),
+      deps = [
+        "//dicer/external:external-scala",
+        # ... other dependencies
+      ],
+    )
+    ```
+  </Step>
+  
+  <Step title="Create server configuration">
+    Extend `SliceletConf` in your server configuration class:
+    
+    ```scala DemoServerConf.scala
+    import com.databricks.conf.trusted.ProjectConf
+    import com.databricks.dicer.external.SliceletConf
+    import com.databricks.rpc.tls.{TLSOptions, TLSOptionsMigration}
+    
+    class DemoServerConf(project: Project.Project, rawConfig: Config)
+        extends ProjectConf(project, rawConfig)
+        with SliceletConf
+        with ServerConf {
+      
+      // Configure TLS if required
+      override def dicerTlsOptions: Option[TLSOptions] = 
+        TLSOptionsMigration.convert(sslArgs)
+    }
+    ```
+  </Step>
+  
+  <Step title="Initialize the Slicelet">
+    Create a Slicelet instance in your server's main method:
+    
+    ```scala DemoServerMain.scala
+    import com.databricks.dicer.external.{Slicelet, Target}
+    
+    object DemoServerMain extends DatabricksMain(Project.DemoServer) {
+      private val SERVER_PORT: Int = 8080
+      
+      override def wrappedMain(args: Array[String]): Unit = {
+        val conf = new DemoServerConf(Project.DemoServer, rawConfig)
+        val target = Target("demo-cache-app")
+        
+        // Create the Slicelet
+        val slicelet = Slicelet(conf, target)
+        
+        // Start your gRPC/HTTP server
+        val server = startServer(slicelet)
+        
+        // Start the Slicelet (registers with Dicer)
+        slicelet.start(SERVER_PORT, listenerOpt = None)
+        
+        logger.info(s"Server started on port $SERVER_PORT")
+        server.awaitTermination()
+      }
+    }
+    ```
+  </Step>
+  
+  <Step title="Check key assignments in request handlers">
+    For each request, create a SliceKeyHandle to check assignment and report load:
+    
+    ```scala DemoServiceImpl.scala
+    import com.databricks.dicer.external.{SliceKey, SliceKeyHandle}
+    
+    class DemoServiceImpl(slicelet: Slicelet) extends DemoServiceGrpc.DemoService {
+      
+      override def getValue(request: GetValueRequestP): Future[GetValueResponseP] = {
+        val key: Int = request.getKey
+        val sliceKey: SliceKey = toSliceKey(key)
+        
+        // Create handle for this key
+        val handle: SliceKeyHandle = slicelet.createHandle(sliceKey)
+        try {
+          // Check if this pod should handle this key
+          if (!handle.isAssignedContinuously) {
+            logger.warn(s"Key $key may not be assigned to this pod")
+            // Either reject request or handle with reduced SLA
+          }
+          
+          // Report load to Dicer (for load balancing)
+          handle.incrementLoadBy(100)
+          
+          // Process the request
+          val value = cache.getIfPresent(key)
+          Future.successful(GetValueResponseP(value = value))
+        } finally {
+          // Always close the handle
+          handle.close()
+        }
+      }
+    }
+    ```
+  </Step>
+  
+  <Step title="Implement graceful shutdown">
+    Add shutdown hooks to drain traffic before terminating:
+    
+    ```scala DemoServerMain.scala
+    import com.databricks.common.util.ShutdownHookManager
+    
+    ShutdownHookManager.addShutdownHook(ShutdownHookManager.DEFAULT_SHUTDOWN_PRIORITY) {
+      logger.info("Initiating graceful shutdown")
+      
+      // Wait for Dicer to reassign keys to other pods
+      Thread.sleep(30000)  // 30 seconds
+      
+      // Stop accepting new requests
+      server.shutdown()
+      
+      // Wait for in-flight requests to complete
+      if (!server.awaitTermination(15, TimeUnit.SECONDS)) {
+        logger.warn("Grace period expired, forcing shutdown")
+        server.shutdownNow()
+      }
+      
+      logger.info("Shutdown complete")
+    }
+    ```
+  </Step>
+</Steps>
+
+## SliceKey Creation
+
+Convert your application keys to SliceKeys for Dicer routing:
+
+```scala
+import com.databricks.dicer.external.{SliceKey, SliceKeyHandle}
+import com.google.common.hash.Hashing
+
+object KeyUtils {
+  def toSliceKey(key: Int): SliceKey = {
+    val keyBytes = java.nio.ByteBuffer.allocate(4).putInt(key).array()
+    val hash = Hashing.murmur3_128().hashBytes(keyBytes).asBytes()
+    SliceKey(hash)
+  }
+  
+  def toSliceKey(key: String): SliceKey = {
+    val hash = Hashing.murmur3_128().hashString(key, java.nio.charset.StandardCharsets.UTF_8).asBytes()
+    SliceKey(hash)
+  }
+}
+```
+
+<Note>
+  Use a consistent hash function across all your services. MurmurHash3 provides good distribution.
+</Note>
+
+## Assignment Monitoring
+
+Implement a `SliceletListener` to track assignment changes:
+
+```scala DemoSliceletListener.scala
+import com.databricks.dicer.external.{Slice, SliceletListener, InfinitySliceKey}
+import com.google.common.collect.{ImmutableRangeSet, Range}
+
+class DemoSliceletListener(slicelet: Slicelet) extends SliceletListener {
+  private val logger = PrefixLogger.create(getClass, "")
+  private var assignedRanges: ImmutableRangeSet[SliceKey] = ImmutableRangeSet.of[SliceKey]()
+  
+  override def onAssignmentUpdated(): Unit = {
+    val assignedSlices: Seq[Slice] = slicelet.assignedSlices
+    val currentRanges = ImmutableRangeSet.copyOf(
+      assignedSlices.map(sliceToRange).asJava
+    )
+    
+    val removed = assignedRanges.difference(currentRanges)
+    val added = currentRanges.difference(assignedRanges)
+    assignedRanges = currentRanges
+    
+    logger.info(
+      s"Assignment updated - Added: $added, Removed: $removed. " +
+      s"Currently assigned ${assignedSlices.size} slices."
+    )
+  }
+  
+  private def sliceToRange(slice: Slice): Range[SliceKey] = slice.highExclusive match {
+    case highExclusive: SliceKey => Range.closedOpen(slice.lowInclusive, highExclusive)
+    case InfinitySliceKey => Range.atLeast(slice.lowInclusive)
+  }
+}
+```
+
+Register the listener when starting the Slicelet:
+
+```scala
+val listener = new DemoSliceletListener(slicelet)
+slicelet.start(SERVER_PORT, Some(listener))
+```
+
+## Load Reporting
+
+Dicer uses load reports to balance keys across pods. Report load proportional to resource consumption:
+
+### Request-Based Load
+
+```scala
+// Report fixed load per request
+handle.incrementLoadBy(100)
+```
+
+### Size-Based Load
+
+```scala
+// Report load based on response size
+val responseBytes = response.serializedSize
+handle.incrementLoadBy(responseBytes.toDouble)
+```
+
+### CPU-Based Load
+
+```scala
+// Report load based on processing time
+val startTime = System.nanoTime()
+val result = processRequest()
+val durationMs = (System.nanoTime() - startTime) / 1_000_000
+handle.incrementLoadBy(durationMs.toDouble)
+```
+
+<Tip>
+  Choose a load metric that correlates with the resource you want to balance (CPU, memory, network). The `max_load_hint` in your target configuration should match this metric's scale.
+</Tip>
+
+## Kubernetes Configuration
+
+Slicelets require specific environment variables. See [Kubernetes Setup](/integration/kubernetes-setup) for details.
+
+## Error Handling
+
+### Unassigned Key Requests
+
+Decide how to handle requests for keys not assigned to this pod:
+
+```scala
+if (!handle.isAssignedContinuously) {
+  // Option 1: Serve anyway (favor availability)
+  logger.warn(s"Serving unassigned key $key")
+  metrics.incrementUnassignedKeyCounter()
+  // Continue processing...
+  
+  // Option 2: Reject request (favor consistency)
+  return Future.failed(new StatusException(
+    Status.UNAVAILABLE.withDescription(s"Key $key not assigned to this pod")
+  ))
+}
+```
+
+### Connection Failures
+
+```scala
+try {
+  slicelet.start(SERVER_PORT, listenerOpt)
+} catch {
+  case e: Exception =>
+    logger.error(s"Failed to start Slicelet: ${e.getMessage}")
+    // Decide whether to fail fast or continue without Dicer
+    throw e
+}
+```
+
+## Complete Example
+
+The demo server provides a complete integration example:
+
+<CodeGroup>
+
+```scala dicer/demo/src/server/DemoServerMain.scala
+package com.databricks.dicer.demo.server
+
+import com.databricks.dicer.external.{Slicelet, Target}
+
+object DemoServerMain extends DatabricksMain(Project.DemoServer) {
+  private val SERVER_PORT: Int = 8080
+  
+  override def wrappedMain(args: Array[String]): Unit = {
+    val conf = new DemoServerConf(Project.DemoServer, rawConfig)
+    val target = Target("demo-cache-app")
+    
+    // Create Slicelet
+    val slicelet = Slicelet(conf, target)
+    val listener = new DemoSliceletListener(slicelet)
+    
+    // Build gRPC server
+    val serviceImpl = new DemoServiceImpl(slicelet)
+    val server = Grpc
+      .newServerBuilderForPort(SERVER_PORT, serverCredentials)
+      .addService(DemoServiceGrpc.bindService(serviceImpl, ExecutionContext.global))
+      .build()
+      .start()
+    
+    logger.info(s"Server started on port $SERVER_PORT")
+    
+    // Register shutdown hook
+    ShutdownHookManager.addShutdownHook(ShutdownHookManager.DEFAULT_SHUTDOWN_PRIORITY) {
+      Thread.sleep(30000)  // Wait for key reassignment
+      server.shutdown()
+      server.awaitTermination(15, TimeUnit.SECONDS)
+    }
+    
+    // Start Slicelet
+    slicelet.start(SERVER_PORT, Some(listener))
+    server.awaitTermination()
+  }
+}
+```
+
+```scala dicer/demo/src/server/DemoServiceImpl.scala
+class DemoServiceImpl(slicelet: Slicelet) extends DemoServiceGrpc.DemoService {
+  private val cache: Cache[Int, String] = Scaffeine()
+    .maximumSize(5000)
+    .build[Int, String]()
+  
+  override def getValue(request: GetValueRequestP): Future[GetValueResponseP] = {
+    val key: Int = request.getKey
+    val sliceKey: SliceKey = DemoCommon.toSliceKey(key)
+    val handle: SliceKeyHandle = slicelet.createHandle(sliceKey)
+    
+    try {
+      if (!handle.isAssignedContinuously) {
+        logger.warn(s"Key $key may not be assigned to this pod")
+      }
+      handle.incrementLoadBy(100)
+      
+      val valueOpt = cache.getIfPresent(key)
+      Future.successful(GetValueResponseP(value = valueOpt))
+    } finally {
+      handle.close()
+    }
+  }
+}
+```
+
+</CodeGroup>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Client Integration" icon="laptop-code" href="/integration/client-integration">
+    Integrate Clerk into your client application
+  </Card>
+  <Card title="Kubernetes Setup" icon="dharmachakra" href="/integration/kubernetes-setup">
+    Configure Kubernetes environment variables
+  </Card>
+</CardGroup>

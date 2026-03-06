@@ -1,0 +1,414 @@
+---
+title: "Slices and Assignments"
+description: "Understanding how Dicer partitions the key space and assigns ranges to resources"
+---
+
+## What is a Slice?
+
+A **Slice** represents a contiguous range of SliceKeys in the form `[lowInclusive .. highExclusive)`. Slices are the fundamental unit of work distribution in Dicer.
+
+```scala
+import com.databricks.dicer.external.{Slice, SliceKey, InfinitySliceKey}
+
+// A slice containing keys from "A" to "M" (exclusive)
+val slice = Slice(
+  lowInclusive = SliceKey("A", hashFunc),
+  highExclusive = SliceKey("M", hashFunc)
+)
+
+// Check if a key belongs to this slice
+val key = SliceKey("hello", hashFunc)
+if (slice.contains(key)) {
+  // Process this key
+}
+```
+
+## Slice Structure
+
+The `Slice` class is a simple but powerful abstraction:
+
+```scala
+final class Slice(
+  val lowInclusive: SliceKey,
+  val highExclusive: HighSliceKey
+) extends Ordered[Slice] {
+
+  /** Returns whether key is contained in this Slice */
+  def contains(key: SliceKey): Boolean =
+    lowInclusive <= key && key < highExclusive
+
+  /** Returns whether another Slice is contained in this Slice */
+  def contains(slice: Slice): Boolean =
+    lowInclusive <= slice.lowInclusive &&
+    highExclusive >= slice.highExclusive
+}
+```
+
+<Note>
+  Slices use **closed-open intervals**: `[lowInclusive .. highExclusive)`. The low bound is included, but the high bound is excluded.
+</Note>
+
+## Special Slice: FULL
+
+Dicer provides a special slice that spans the entire key space:
+
+```scala
+// The full slice contains all possible keys
+val fullSlice = Slice.FULL
+// Equivalent to: Slice(SliceKey.MIN, InfinitySliceKey)
+
+assert(fullSlice.contains(anyKey))  // true for any key
+```
+
+## Infinity Slice Key
+
+The high bound of a slice can be the **InfinitySliceKey** sentinel, which sorts after any other key:
+
+```scala
+// A slice containing all keys >= "M"
+val openEndedSlice = Slice.atLeast(SliceKey("M", hashFunc))
+// Equivalent to: Slice(SliceKey("M", hashFunc), InfinitySliceKey)
+
+println(openEndedSlice)  // [0x... .. ∞)
+```
+
+```scala
+object InfinitySliceKey extends HighSliceKey {
+  override def compare(that: HighSliceKey): Int = that match {
+    case _: SliceKey => 1        // InfinitySliceKey > any SliceKey
+    case InfinitySliceKey => 0   // InfinitySliceKey == InfinitySliceKey
+  }
+
+  override def toString: String = "∞"
+}
+```
+
+## Creating Slices
+
+### Bounded Slice
+
+```scala
+import com.databricks.dicer.external.Slice
+
+// Create a slice with explicit bounds
+val slice = Slice(
+  lowInclusive = SliceKey("start", hashFunc),
+  highExclusive = SliceKey("end", hashFunc)
+)
+
+// Using hex fingerprints (recommended)
+val hexSlice = Slice(
+  lowInclusive = SliceKey.withIdentityFunction(
+    ByteString.copyFrom(Array[Byte](0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+  ),
+  highExclusive = SliceKey.withIdentityFunction(
+    ByteString.copyFrom(Array[Byte](0x80.toByte, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00))
+  )
+)
+println(hexSlice)  // [0x0000000000000000 .. 0x8000000000000000)
+```
+
+### Open-Ended Slice
+
+```scala
+// Create a slice from a starting point to infinity
+val openSlice = Slice.atLeast(SliceKey("start", hashFunc))
+
+// All keys from the start key onwards
+assert(openSlice.contains(SliceKey("start", hashFunc)))
+assert(openSlice.contains(SliceKey("zzzzz", hashFunc)))
+```
+
+## Slice Operations
+
+### Containment Checks
+
+```scala
+val slice = Slice(
+  SliceKey("A", hashFunc),
+  SliceKey("M", hashFunc)
+)
+
+// Check if a key is in the slice
+val key1 = SliceKey("C", hashFunc)
+val key2 = SliceKey("Z", hashFunc)
+
+assert(slice.contains(key1))   // true: "C" is in [A .. M)
+assert(!slice.contains(key2))  // false: "Z" is not in [A .. M)
+
+// Check if another slice is contained
+val innerSlice = Slice(
+  SliceKey("B", hashFunc),
+  SliceKey("K", hashFunc)
+)
+val outerSlice = Slice(
+  SliceKey("A", hashFunc),
+  SliceKey("M", hashFunc)
+)
+
+assert(outerSlice.contains(innerSlice))  // true: [B..K) ⊆ [A..M)
+```
+
+### Comparison and Ordering
+
+```scala
+val slice1 = Slice(SliceKey("A", hashFunc), SliceKey("M", hashFunc))
+val slice2 = Slice(SliceKey("M", hashFunc), SliceKey("Z", hashFunc))
+val slice3 = Slice(SliceKey("A", hashFunc), SliceKey("Z", hashFunc))
+
+// Slices are ordered by lowInclusive, then by highExclusive
+assert(slice1 < slice2)   // "A" < "M"
+assert(slice1 < slice3)   // same low, but "M" < "Z"
+
+// Can be sorted
+val sortedSlices = Seq(slice2, slice3, slice1).sorted
+assert(sortedSlices == Seq(slice1, slice3, slice2))
+```
+
+## What is an Assignment?
+
+An **Assignment** is a complete set of non-overlapping slices that:
+1. **Cover the full key space** from `SliceKey.MIN` to `InfinitySliceKey`
+2. **Have no gaps** between consecutive slices
+3. **Do not overlap** with each other
+4. Each slice is **assigned to one or more resources** (pods)
+
+<Frame>
+  <img src="https://raw.githubusercontent.com/databricks/dicer/main/docs/images/dicer-assignment.png" alt="Dicer Assignment" />
+</Frame>
+
+### Assignment Properties
+
+```
+Assignment Example:
+[0x0000000000000000 .. 0x4000000000000000) → pod-1
+[0x4000000000000000 .. 0x8000000000000000) → pod-2
+[0x8000000000000000 .. 0xC000000000000000) → pod-3  (hot slice)
+[0x8000000000000000 .. 0xC000000000000000) → pod-4  (replicated)
+[0xC000000000000000 .. ∞) → pod-1
+```
+
+<Tip>
+  Notice that the hot slice `[0x8000... .. 0xC000...]` is assigned to both `pod-3` and `pod-4`. This is **asymmetric replication** for handling hot keys.
+</Tip>
+
+## Why Slices Instead of Individual Keys?
+
+Dicer operates on **ranges of keys** rather than individual keys for several critical reasons:
+
+<CardGroup cols={2}>
+  <Card title="Scalability" icon="arrow-up-right-dots">
+    Applications can have billions of keys. Managing individual key assignments would be prohibitively expensive.
+  </Card>
+  <Card title="Efficiency" icon="gauge-high">
+    Lookups in a range-based assignment are O(log n) where n is the number of slices (typically dozens), not keys (potentially billions).
+  </Card>
+  <Card title="Low Overhead" icon="feather">
+    Assignment updates are small and fast to distribute, even with frequent rebalancing.
+  </Card>
+  <Card title="Flexibility" icon="arrows-left-right-to-line">
+    Slice boundaries can be adjusted dynamically to respond to changing load patterns.
+  </Card>
+</CardGroup>
+
+## Dynamic Slice Operations
+
+Dicer continuously adjusts slice boundaries and assignments based on real-time signals:
+
+### Slice Splitting
+
+When a slice becomes overloaded, Dicer splits it:
+
+```
+Before:
+[0x0000... .. 0x8000...) → pod-1 (overloaded)
+[0x8000... .. ∞) → pod-2
+
+After Split:
+[0x0000... .. 0x4000...) → pod-1
+[0x4000... .. 0x8000...) → pod-3 (newly assigned)
+[0x8000... .. ∞) → pod-2
+```
+
+### Slice Merging
+
+Underutilized slices are merged to reduce overhead:
+
+```
+Before:
+[0x0000... .. 0x2000...) → pod-1 (light load)
+[0x2000... .. 0x4000...) → pod-1 (light load)
+[0x4000... .. ∞) → pod-2
+
+After Merge:
+[0x0000... .. 0x4000...) → pod-1 (merged)
+[0x4000... .. ∞) → pod-2
+```
+
+### Hot Key Isolation
+
+Extremely hot keys can be isolated into their own slice:
+
+```
+Before:
+[0x0000... .. 0x8000...) → pod-1
+[0x8000... .. ∞) → pod-2
+
+# Key 0x5555... is extremely hot
+
+After Isolation:
+[0x0000... .. 0x5555...) → pod-1
+[0x5555... .. 0x5555...\0) → pod-3 (dedicated to hot key)
+[0x5555...\0 .. 0x8000...) → pod-1
+[0x8000... .. ∞) → pod-2
+```
+
+<Note>
+  Notice the `\0` suffix on the hot key's high bound. Dicer uses a null byte suffix to create a minimal range containing exactly one key.
+</Note>
+
+### Asymmetric Replication
+
+For read-heavy workloads, slices can be replicated:
+
+```
+Before:
+[0x0000... .. 0x5555...) → pod-1
+[0x5555... .. 0x8000...) → pod-2 (high read load)
+[0x8000... .. ∞) → pod-3
+
+After Replication:
+[0x0000... .. 0x5555...) → pod-1
+[0x5555... .. 0x8000...) → pod-2 (primary)
+[0x5555... .. 0x8000...) → pod-4 (replica)
+[0x8000... .. ∞) → pod-3
+```
+
+## Working with Assignments in Code
+
+### Server Side: Handling Slice Changes
+
+```scala
+import com.databricks.dicer.external.{SliceletListener, Slice}
+
+class MyService extends SliceletListener {
+  private val ownedSlices = scala.collection.mutable.Set[Slice]()
+
+  override def onSlicesAdded(slices: Set[Slice]): Unit = {
+    slices.foreach { slice =>
+      logger.info(s"Received new slice: $slice")
+      ownedSlices.add(slice)
+      initializeStateForSlice(slice)
+    }
+  }
+
+  override def onSlicesRemoved(slices: Set[Slice]): Unit = {
+    slices.foreach { slice =>
+      logger.info(s"Removing slice: $slice")
+      ownedSlices.remove(slice)
+      cleanupStateForSlice(slice)
+    }
+  }
+
+  def handleRequest(key: SliceKey): Response = {
+    // Check if we own this key
+    val owningSlice = ownedSlices.find(_.contains(key))
+    owningSlice match {
+      case Some(slice) =>
+        // Process request with local state
+        processWithLocalState(key, slice)
+      case None =>
+        // Key not assigned to us
+        throw new IllegalStateException(s"Key $key not assigned to this pod")
+    }
+  }
+}
+```
+
+### Client Side: Looking up Assignments
+
+```scala
+import com.databricks.dicer.external.{Clerk, SliceKey}
+
+class MyClient {
+  private val clerk = Clerk.create(Target("my-service"))
+
+  def sendRequest(userId: String): Response = {
+    // Map application key to SliceKey
+    val key = SliceKey(userId, hashFunc)
+
+    // Clerk internally looks up which slice contains this key
+    // and returns the pod assigned to that slice
+    val podAddress = clerk.lookup(key)
+
+    // Send RPC to the pod
+    rpcClient.sendTo(podAddress, key, requestData)
+  }
+}
+```
+
+## Assignment Versioning
+
+Each assignment has a version number that increments with each update:
+
+```
+Version 1: Initial assignment
+Version 2: Split hot slice
+Version 3: Moved slice before pod shutdown
+Version 4: Merged underutilized slices
+...
+```
+
+Clients and servers cache assignments locally and update when new versions are available. This allows for:
+- **Fast lookups**: No remote calls needed for routing
+- **Eventual consistency**: Updates propagate asynchronously
+- **High availability**: Services continue operating during assignment updates
+
+## Best Practices
+
+<AccordionGroup>
+  <Accordion title="Handle slice changes gracefully" icon="hand">
+    Your service should handle `onSlicesAdded` and `onSlicesRemoved` callbacks efficiently. Initialize state for new slices and clean up state for removed slices promptly.
+  </Accordion>
+  <Accordion title="Don't assume slice boundaries" icon="compass">
+    Slice boundaries are dynamic and can change at any time. Always check if you own a key rather than making assumptions.
+  </Accordion>
+  <Accordion title="Report load accurately" icon="chart-line">
+    Provide accurate load metrics to help Dicer make optimal assignment decisions.
+  </Accordion>
+  <Accordion title="Plan for replication" icon="copy">
+    If your workload is read-heavy, design your service to support slice replication with eventual consistency.
+  </Accordion>
+</AccordionGroup>
+
+## Monitoring Slices
+
+Dicer provides metrics for monitoring slice distribution:
+
+```
+# Number of slices assigned to this pod
+dicer_pod_slice_count{target="my-service",pod="pod-1"} 15
+
+# Total number of slices for this target
+dicer_target_slice_count{target="my-service"} 42
+
+# Load per slice
+dicer_slice_load{target="my-service",slice_id="0x0000...:0x4000..."} 856.3
+```
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="SliceKeys" icon="key" href="/concepts/slice-keys">
+    Learn how application keys are transformed into SliceKeys
+  </Card>
+  <Card title="Slicelet API" icon="server" href="/api/slicelet">
+    Integrate Dicer into your service with the Slicelet library
+  </Card>
+  <Card title="Clerk API" icon="paper-plane" href="/api/clerk">
+    Route requests efficiently with the Clerk library
+  </Card>
+  <Card title="Load Reporting" icon="chart-simple" href="/operations/best-practices">
+    Configure load reporting for optimal balancing
+  </Card>
+</CardGroup>

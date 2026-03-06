@@ -1,0 +1,449 @@
+---
+title: Troubleshooting
+description: Common issues and debugging techniques for Dicer deployments
+---
+
+## Quick Diagnostics
+
+When encountering issues, start with these diagnostic commands:
+
+```bash
+# Check pod status across all namespaces
+kubectl get pods -n dicer-assigner
+kubectl get pods -n <your-service-namespace>
+
+# View recent logs
+kubectl logs -n <namespace> -l app=<app-label> --tail=50
+
+# Access the info service
+kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+# Then open http://localhost:7777
+```
+
+## Common Issues
+
+<AccordionGroup>
+  <Accordion title="Pods Not Starting">
+    **Symptoms:**
+    - Pods stuck in `Pending`, `ContainerCreating`, or `CrashLoopBackOff`
+    - Services not becoming ready
+
+    **Diagnosis:**
+    ```bash
+    kubectl describe pod -n <namespace> <pod-name>
+    kubectl logs -n <namespace> <pod-name>
+    ```
+
+    **Common Causes:**
+    
+    1. **Image pull errors**
+       - Check image name and registry access
+       - Verify image exists: `docker pull <image-name>`
+    
+    2. **Resource constraints**
+       - Insufficient CPU/memory on nodes
+       - Check: `kubectl describe nodes`
+    
+    3. **Configuration errors**
+       - Missing environment variables (POD_IP, POD_UID, LOCATION)
+       - Invalid config values
+       - Review deployment YAML
+    
+    4. **Missing secrets** (SSL mode)
+       - Verify TLS secrets exist:
+       ```bash
+       kubectl get secrets -n <namespace>
+       kubectl describe secret -n <namespace> <secret-name>
+       ```
+
+    **Resolution:**
+    - Fix deployment configuration
+    - Ensure required environment variables are set
+    - Verify resource availability
+    - For SSL mode, regenerate certificates if needed
+  </Accordion>
+
+  <Accordion title="Connection Errors Between Components">
+    **Symptoms:**
+    - Clerks can't reach Slicelets
+    - Slicelets can't connect to Assigner
+    - "Connection refused" or timeout errors
+
+    **Diagnosis:**
+    ```bash
+    # Verify services exist
+    kubectl get svc -n dicer-assigner
+    kubectl get svc -n <namespace>
+    
+    # Check service endpoints
+    kubectl get endpoints -n dicer-assigner dicer-assigner
+    kubectl get endpoints -n <namespace> <service-name>
+    
+    # Test connectivity from client pod
+    kubectl exec -it -n <client-namespace> <pod-name> -- curl http://<service-name>.<namespace>:8080/health
+    ```
+
+    **Common Causes:**
+    
+    1. **Service not created**
+       - ClusterIP service missing
+       - Check Helm deployment
+    
+    2. **Port misconfiguration**
+       - Default Slicelet RPC port: 24510
+       - Verify ports match in Service and Deployment
+    
+    3. **Network policies**
+       - Restrictive network policies blocking traffic
+       - Check: `kubectl get networkpolicies -n <namespace>`
+    
+    4. **Wrong Assigner host configuration**
+       - Slicelets need `databricks.dicer.assigner.host` config
+       - Should point to Assigner service DNS name
+
+    **Resolution:**
+    - Ensure Service exposes containerPort 24510 for Slicelets
+    - Verify Assigner hostname in server ConfigMap
+    - Check that ClusterIP is properly configured
+    - Review network policies
+  </Accordion>
+
+  <Accordion title="High Misdirected Request Rate">
+    **Symptoms:**
+    - Servers receiving many requests for keys they don't own
+    - Warning logs about unaffinitized requests
+    - Performance degradation
+
+    **Diagnosis:**
+    ```bash
+    # Check server logs for misdirected requests
+    kubectl logs -n <namespace> -l app=<app> | grep -i "not assigned\|misdirected"
+    
+    # View current assignment
+    kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+    # Open http://localhost:7777 and check Assignment Information
+    ```
+
+    **Common Causes:**
+    
+    1. **Clerk and Slicelet using different SliceKey generation**
+       - Must use same hash function
+       - Hash function must be stable across runtimes
+    
+    2. **Network delays**
+       - Assignment updates propagating slowly
+       - Some misdirection is normal during transitions
+    
+    3. **Rapid assignment changes**
+       - Frequent pod restarts
+       - Aggressive load balancing
+    
+    4. **Configuration mismatch**
+       - Wrong target name
+       - Multiple configurations for same target
+
+    **Resolution:**
+    - Ensure clients and servers share SliceKey generation logic
+    - Use stable hash functions (e.g., FarmHash)
+    - Monitor misdirected request percentage; alert if > 5-10%
+    - Servers should still handle misdirected requests (log but serve)
+    - Check that target name is consistent across all components
+  </Accordion>
+
+  <Accordion title="Zero Downtime Not Working During Rolling Restarts">
+    **Symptoms:**
+    - Request errors during rolling updates
+    - Client sees connection failures
+    - Keys not reassigned before pod termination
+
+    **Diagnosis:**
+    ```bash
+    # Watch rolling restart
+    kubectl rollout status deployment/<deployment> -n <namespace>
+    
+    # Check client logs for errors
+    kubectl logs -n <client-namespace> -l app=<client-app> --tail=50
+    
+    # Verify shutdown hook is working
+    kubectl logs -n <namespace> <terminating-pod> | grep -i "shutdown\|termination"
+    ```
+
+    **Common Causes:**
+    
+    1. **Missing shutdown hook**
+       - Server doesn't delay shutdown to allow reassignment
+       - Needs 30-second delay minimum
+    
+    2. **terminationGracePeriodSeconds too short**
+       - Default 30s may not be enough
+       - Should be 30-300s depending on app
+    
+    3. **Readiness probe failing immediately**
+       - Pod becomes unroutable before Dicer can reassign
+       - Keep readiness passing during graceful shutdown
+    
+    4. **Rolling update too aggressive**
+       - Multiple pods updating simultaneously
+       - Should update 1 pod at a time
+
+    **Resolution:**
+    - Implement shutdown hook with 30s delay (see demo server example)
+    - Set `terminationGracePeriodSeconds: 60` or higher
+    - Configure rolling update: `maxUnavailable: 1`, `maxSurge: 1`
+    - Keep pod routable during shutdown until Dicer reassigns
+  </Accordion>
+
+  <Accordion title="Load Imbalance Not Resolving">
+    **Symptoms:**
+    - Some pods consistently overloaded
+    - Load distribution skewed
+    - No slice reassignments happening
+
+    **Diagnosis:**
+    ```bash
+    # View load distribution via info service
+    kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+    # Open http://localhost:7777 and check load per pod
+    
+    # Check server logs for slice movements
+    kubectl logs -n <namespace> -l app=<app> | grep -i "added slices\|removed slices"
+    ```
+
+    **Common Causes:**
+    
+    1. **Not reporting load**
+       - Servers not calling `handle.incrementLoadBy()`
+       - Load reporting missing for some request types
+    
+    2. **Incorrect max_load_hint**
+       - Set too high or too low
+       - Doesn't reflect actual pod capacity
+    
+    3. **High imbalance_tolerance_hint**
+       - Allows too much imbalance before rebalancing
+       - Trade-off between stability and balance
+    
+    4. **Inadequate load reporting**
+       - Not reporting load for throttled/rejected requests
+       - Variable request costs not accounted for
+
+    **Resolution:**
+    - Ensure all requests report load, including failed ones
+    - Run load tests to calibrate `max_load_hint`
+    - Adjust `imbalance_tolerance_hint` (default: DEFAULT)
+    - Report appropriate load based on request cost
+    - Check that load is reported as rates, not gauges
+  </Accordion>
+
+  <Accordion title="Crash Detection Too Slow">
+    **Symptoms:**
+    - Pod crashes but keys not reassigned for ~30 seconds
+    - Requests failing during that window
+
+    **Diagnosis:**
+    ```bash
+    # Check Assigner logs for health timeout events
+    kubectl logs -n dicer-assigner -l app=dicer-assigner | grep -i "health\|timeout\|crash"
+    
+    # Verify crashed pod status
+    kubectl get pods -n <namespace>
+    ```
+
+    **Explanation:**
+    - Dicer health timeout is **30 seconds** by design
+    - This is expected behavior for unplanned crashes
+    - Planned restarts achieve zero downtime via shutdown hooks
+
+    **Mitigation:**
+    - Accept 30s detection time for crashes (unavoidable)
+    - Implement proper shutdown hooks for planned restarts
+    - Use multiple replicas for redundancy
+    - Monitor pod health and alert on crashes
+  </Accordion>
+
+  <Accordion title="TLS/SSL Errors (SSL Mode)">
+    **Symptoms:**
+    - Certificate validation failures
+    - "certificate signed by unknown authority" errors
+    - Components can't establish secure connections
+
+    **Diagnosis:**
+    ```bash
+    # Verify secrets exist
+    kubectl get secrets -n dicer-assigner
+    kubectl get secrets -n <namespace>
+    
+    # Inspect secret contents
+    kubectl describe secret -n <namespace> <secret-name>
+    
+    # Check certificate details
+    kubectl get secret <secret-name> -n <namespace> -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -text -noout
+    ```
+
+    **Common Causes:**
+    
+    1. **Secrets not created**
+       - Missing TLS secrets in namespace
+       - Setup script not run with `--ssl` flag
+    
+    2. **Certificate expiration**
+       - Self-signed certs expired
+       - Check expiration date
+    
+    3. **Wrong secret names**
+       - Deployment expects specific secret names
+       - Check values.yaml
+    
+    4. **Certificate/key mismatch**
+       - Corrupted during creation
+       - CA doesn't match between components
+
+    **Resolution:**
+    - Regenerate certificates: `dicer/demo/scripts/setup.sh --ssl`
+    - Ensure all namespaces have required secrets
+    - Verify secret names match deployment configuration
+    - Check certificate chain is complete (cert + CA)
+  </Accordion>
+</AccordionGroup>
+
+## Debugging Tools
+
+### Info Service (Port 7777)
+
+The most powerful debugging tool is the info service:
+
+<Steps>
+  <Step title="Port Forward">
+    ```bash
+    kubectl port-forward -n <namespace> deployment/<deployment> 7777:7777
+    ```
+  </Step>
+  
+  <Step title="Open Browser">
+    Navigate to http://localhost:7777
+  </Step>
+  
+  <Step title="Access Admin Debug">
+    Click "Admin Debug" to view:
+    - Assignment state
+    - Slice ranges
+    - Pod IP addresses
+    - Load distribution
+  </Step>
+  
+  <Step title="Expand Assignment">
+    On the Assignment Information page, expand to see full details
+  </Step>
+</Steps>
+
+### Kubectl Commands
+
+<CodeGroup>
+```bash Pod Status
+# Check pod health
+kubectl get pods -n <namespace>
+kubectl describe pod -n <namespace> <pod-name>
+```
+
+```bash Logs
+# View logs
+kubectl logs -n <namespace> <pod-name> --tail=100 -f
+
+# Logs for all pods with label
+kubectl logs -n <namespace> -l app=<app> --tail=50
+```
+
+```bash Services & Endpoints
+# Verify services
+kubectl get svc -n <namespace>
+kubectl get endpoints -n <namespace> <service-name>
+```
+
+```bash Events
+# Check cluster events
+kubectl get events -n <namespace> --sort-by='.lastTimestamp'
+```
+
+```bash Exec Into Pod
+# Interactive shell
+kubectl exec -it -n <namespace> <pod-name> -- bash
+
+# Run one-off command
+kubectl exec -n <namespace> <pod-name> -- cat /service.log
+```
+</CodeGroup>
+
+### Log Analysis
+
+Use these commands to filter logs effectively:
+
+```bash
+# Find errors
+kubectl logs -n <namespace> <pod-name> | grep -i error
+
+# Track assignment changes
+kubectl logs -n <namespace> <pod-name> | grep -i "added slices\|removed slices"
+
+# Monitor shutdown sequences
+kubectl logs -n <namespace> <pod-name> | grep -i "shutdown\|termination"
+
+# Check load reporting
+kubectl logs -n <namespace> <pod-name> | grep -i "load"
+```
+
+## Advanced Debugging
+
+### Testing with DicerTestEnvironment
+
+For integration testing and debugging, use `DicerTestEnvironment`:
+
+```scala
+import com.databricks.dicer.external.DicerTestEnvironment
+
+// Create in-process Dicer for testing
+val env = DicerTestEnvironment.create()
+
+// Create Clerks and Slicelets
+val slicelet = env.createSlicelet(targetName, location)
+val clerk = env.createClerk(targetName, location)
+
+// Control assignment for testing
+env.setAssignment(customAssignment)
+```
+
+See [DicerTestEnvironment.scala](https://github.com/databricks/dicer/blob/main/dicer/external/src/DicerTestEnvironment.scala) for details.
+
+### Network Debugging
+
+Test connectivity between components:
+
+```bash
+# From client pod, test server connectivity
+kubectl exec -it -n <client-ns> <client-pod> -- curl http://<service>.<namespace>:8080/health
+
+# Test Slicelet RPC port
+kubectl exec -it -n <namespace> <pod> -- nc -zv <service-name> 24510
+
+# Test Assigner connectivity
+kubectl exec -it -n <namespace> <pod> -- curl http://dicer-assigner.dicer-assigner:8080/health
+```
+
+## Getting Help
+
+If you're still stuck:
+
+1. **Check logs**: Start with server logs, then Assigner, then client logs
+2. **Use info service**: Visual inspection of assignment state is invaluable
+3. **Review configuration**: Double-check target configs, environment variables, and Helm values
+4. **Community support**: Join the discussion at [dicer-discuss@databricks.com](https://groups.google.com/a/databricks.com/g/dicer-discuss)
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Monitoring" icon="chart-line" href="/operations/monitoring">
+    Set up monitoring to catch issues early
+  </Card>
+  <Card title="Best Practices" icon="star" href="/operations/best-practices">
+    Follow best practices to avoid common issues
+  </Card>
+</CardGroup>

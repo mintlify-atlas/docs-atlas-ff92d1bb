@@ -1,0 +1,314 @@
+---
+title: "ClerkConf"
+description: "Configuration trait for Dicer Clerk applications"
+---
+
+## Overview
+
+The `ClerkConf` trait provides configuration for applications that act as Dicer Clerks (clients that request and receive slice assignments). Applications should extend this trait in their configuration class to inherit all necessary Dicer Clerk settings.
+
+## Trait Definition
+
+```scala
+trait ClerkConf extends DicerClientConf
+```
+
+## Extension Pattern
+
+To use `ClerkConf` in your application:
+
+```scala
+import com.databricks.dicer.external.ClerkConf
+import com.databricks.rpc.tls.TLSOptions
+
+object MyClientConf extends ClerkConf {
+  // Your application-specific configuration
+  
+  // Required: Implement TLS options
+  override protected def dicerTlsOptions: Option[TLSOptions] = ???
+  override protected def dicerClientTlsOptions: Option[TLSOptions] = dicerTlsOptions
+  override protected def dicerServerTlsOptions: Option[TLSOptions] = dicerTlsOptions
+}
+```
+
+## Configuration Fields
+
+All fields are private to the Dicer package and configured via system properties.
+
+### Rate Limiting
+
+<ParamField path="enableClerkRateLimiting" type="Boolean">
+  **Config key:** `databricks.dicer.clerk.enableClerkRateLimiting`
+  
+  Whether to enable rate limiting in the Clerk for watch requests. This prevents DOS attacks from misbehaving peers that immediately respond to watch requests instead of waiting for the requested timeout or new assignments.
+  
+  **When to enable:** If your Clerks connect to Slicelets running in untrusted environments (such as `dicer-assigner-untrusted`).
+  
+  **Default:** `false`
+  
+  **Scope:** Applies to all Clerks in the process, not per-target. Since sending watch requests is internal Dicer logic (not customer-controlled), uniform rate limiting across all targets is reasonable.
+  
+  **Note:** As of January 2026, only internal-system Slicelets running in untrusted environments may be intentionally misbehaving.
+</ParamField>
+
+## Slicelet URI Construction
+
+The Clerk constructs URIs to connect to Slicelets:
+
+```scala
+private[dicer] final def getSliceletURI(sliceletHostName: String): URI = {
+  URI.create(s"$sliceletHostName:$dicerSliceletRpcPort")
+}
+```
+
+The `dicerSliceletRpcPort` is inherited from `RPCPortConf`.
+
+## Inherited Configuration
+
+`ClerkConf` extends `DicerClientConf`, which provides:
+
+### TLS Configuration
+
+<ParamField path="dicerTlsOptions" type="Option[TLSOptions]" required>
+  TLS options for Dicer communication. Must be implemented by your service configuration.
+  
+  Most services should already have TLS options defined. This is used by Dicer clients to communicate with internal services for getting assignments.
+</ParamField>
+
+<ParamField path="dicerClientTlsOptions" type="Option[TLSOptions]">
+  TLS options for connecting to the Assigner. If not overridden, defaults to `dicerTlsOptions`.
+</ParamField>
+
+<ParamField path="dicerServerTlsOptions" type="Option[TLSOptions]">
+  TLS options for server operations. If not overridden, defaults to `dicerTlsOptions`.
+  
+  **Note:** While Clerks are primarily clients, this may be used for internal server components.
+</ParamField>
+
+### Watch Configuration
+
+<ParamField path="watchStubCacheTimeSeconds" type="Int">
+  **Config key:** `databricks.dicer.client.watchStubCacheTimeSeconds`
+  
+  The client may be directed to use specific addresses for watch requests, which are stored in a cache. This controls how long unaccessed stubs remain in the cache.
+  
+  Should be longer than the connection idle timeout (currently 60 seconds by default) to avoid creating multiple connections to the same endpoint.
+  
+  **Default:** `300` (5 minutes)
+</ParamField>
+
+### Additional Inherited Traits
+
+`ClerkConf` also inherits from:
+- `RPCPortConf` - RPC port configuration
+- `CommonSslConf` - Common SSL settings
+- `InternalClientConf` - Internal client configuration
+- `LocationConf` - Location/datacenter configuration
+
+## Configuration Example
+
+Basic Clerk configuration:
+
+```scala
+package com.example.myclient
+
+import com.databricks.dicer.external.ClerkConf
+import com.databricks.rpc.tls.TLSOptions
+
+object MyClientConf extends ClerkConf {
+  // Application-specific settings
+  val requestTimeout: Int = configure("myclient.requestTimeout", 5000)
+  val maxRetries: Int = configure("myclient.maxRetries", 3)
+  
+  // Required: Implement Dicer TLS configuration
+  override protected def dicerTlsOptions: Option[TLSOptions] = {
+    Some(TLSOptions(
+      trustStore = configure("myclient.tls.trustStore", "/etc/ssl/truststore.jks"),
+      keyStore = configure("myclient.tls.keyStore", "/etc/ssl/keystore.jks"),
+      trustStorePassword = sys.env.get("TRUSTSTORE_PASSWORD"),
+      keyStorePassword = sys.env.get("KEYSTORE_PASSWORD")
+    ))
+  }
+  
+  // Optional: Custom client TLS if connecting to Assigner requires different certs
+  override protected def dicerClientTlsOptions: Option[TLSOptions] = {
+    dicerTlsOptions // Use same as default
+  }
+}
+```
+
+## Enabling Rate Limiting
+
+For Clerks connecting to untrusted Slicelets:
+
+```scala
+object MyClientConf extends ClerkConf {
+  // Enable rate limiting via system property before conf initialization
+  System.setProperty("databricks.dicer.clerk.enableClerkRateLimiting", "true")
+  
+  override protected def dicerTlsOptions: Option[TLSOptions] = ???
+}
+```
+
+Or set via environment/system properties:
+
+```bash
+# In your deployment configuration
+export DATABRICKS_DICER_CLERK_ENABLECLERKREATELIMITING=true
+```
+
+## Kubernetes Deployment Example
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-clerk-client
+spec:
+  template:
+    spec:
+      containers:
+      - name: client
+        env:
+        # Enable rate limiting if needed
+        - name: DATABRICKS_DICER_CLERK_ENABLECLERKREATELIMITING
+          value: "true"
+        
+        # Watch stub cache configuration
+        - name: DATABRICKS_DICER_CLIENT_WATCHSTUBCACHETIMESECONDS
+          value: "300"
+        
+        # TLS configuration
+        - name: TRUSTSTORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: tls-secrets
+              key: truststore-password
+        - name: KEYSTORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: tls-secrets
+              key: keystore-password
+```
+
+## Testing Configuration
+
+For unit tests or local development:
+
+```scala
+import com.databricks.dicer.external.ClerkConf
+import com.databricks.rpc.tls.TLSOptions
+
+object TestClerkConf extends ClerkConf {
+  // Disable TLS for local testing
+  override protected def dicerTlsOptions: Option[TLSOptions] = None
+  
+  override protected def dicerClientTlsOptions: Option[TLSOptions] = None
+  
+  override protected def dicerServerTlsOptions: Option[TLSOptions] = None
+}
+
+// In test setup
+System.setProperty("databricks.dicer.clerk.enableClerkRateLimiting", "false")
+System.setProperty("databricks.dicer.client.watchStubCacheTimeSeconds", "60")
+```
+
+## Rate Limiting Behavior
+
+When `enableClerkRateLimiting` is enabled:
+
+1. **Normal operation:** Clerk sends watch request, waits for timeout or new assignment
+2. **Misbehaving peer:** Peer immediately responds to every watch request
+3. **Rate limiting kicks in:** Clerk delays sending consecutive watch requests
+4. **Protection:** Prevents DOS from flooding the Clerk with watch responses
+
+**Watch request flow:**
+
+```
+┌──────┐                           ┌──────────┐
+│Clerk │                           │Slicelet  │
+└──┬───┘                           └────┬─────┘
+   │                                    │
+   │ Watch(timeout=60s)                 │
+   │───────────────────────────────────>│
+   │                                    │
+   │         Wait up to 60s             │
+   │         or until assignment        │
+   │                                    │
+   │<───────────────────────────────────│
+   │ Response (after 60s or change)     │
+   │                                    │
+   │ [Rate limit delay if too fast]     │
+   │                                    │
+   │ Next watch request                 │
+   │───────────────────────────────────>│
+```
+
+## Best Practices
+
+1. **Implement TLS in production** - Never return `None` for `dicerTlsOptions` in production environments
+2. **Enable rate limiting selectively** - Only enable if connecting to potentially untrusted Slicelets
+3. **Use default cache timeout** - The 5-minute default works well for most scenarios
+4. **Secure TLS credentials** - Store passwords in secrets management systems, not in code
+5. **Monitor watch connections** - Track watch request patterns to detect issues early
+
+## Troubleshooting
+
+### Excessive watch requests
+
+**Symptom:** High CPU usage, many rapid watch connections
+
+**Solution:** Enable rate limiting:
+```scala
+System.setProperty("databricks.dicer.clerk.enableClerkRateLimiting", "true")
+```
+
+### Connection pool exhaustion
+
+**Symptom:** "Too many open connections" errors
+
+**Check:**
+- Is `watchStubCacheTimeSeconds` set appropriately?
+- Are stubs being evicted too quickly, causing reconnections?
+
+**Solution:** Increase cache time:
+```scala
+System.setProperty("databricks.dicer.client.watchStubCacheTimeSeconds", "600")
+```
+
+### TLS connection failures
+
+**Symptom:** "SSL handshake failed" or certificate errors
+
+**Check:**
+- Are `dicerTlsOptions` properly configured?
+- Are certificate paths correct?
+- Are passwords valid?
+- Do certificates match the Slicelet's expected identity?
+
+### Stale assignments
+
+**Symptom:** Clerk not receiving updated assignments
+
+**Check:**
+- Are watch requests completing successfully?
+- Is rate limiting too aggressive?
+- Check Slicelet logs for watch response patterns
+
+## Comparison with SliceletConf
+
+| Feature | ClerkConf | SliceletConf |
+|---------|-----------|-------------|
+| Role | Client (requests assignments) | Server (serves assignments) |
+| Rate limiting config | `enableClerkRateLimiting` | `enableSliceletRateLimiting` |
+| Requires Assigner host | No (discovers via watch) | Yes (`assignerHost`) |
+| Requires identity fields | No | Yes (POD_IP, POD_UID, etc.) |
+| Extends WatchServerConf | No | Yes |
+| Primary purpose | Consume slice assignments | Serve data for assigned slices |
+
+## Related
+
+- [SliceletConf](/api/configuration/slicelet-config) - Configuration for Slicelets (servers)
+- [Clerk API](/api/core/clerk) - Clerk runtime interface
+- [Watch Protocol](/guides/watch-protocol) - Understanding watch request flow
+- [Security Guide](/guides/security) - TLS and security best practices

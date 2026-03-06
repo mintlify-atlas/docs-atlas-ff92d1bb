@@ -1,0 +1,256 @@
+---
+title: "SliceletConf"
+description: "Configuration trait for Dicer Slicelet applications"
+---
+
+## Overview
+
+The `SliceletConf` trait provides configuration for applications that act as Dicer Slicelets (servers that receive and serve slice assignments). Applications should extend this trait in their configuration class to inherit all necessary Dicer Slicelet settings.
+
+## Trait Definition
+
+```scala
+trait SliceletConf extends DicerClientConf with WatchServerConf
+```
+
+## Extension Pattern
+
+To use `SliceletConf` in your application:
+
+```scala
+import com.databricks.dicer.external.SliceletConf
+
+object MyServiceConf extends SliceletConf {
+  // Your application-specific configuration
+  
+  // Required: Implement TLS options
+  override protected def dicerTlsOptions: Option[TLSOptions] = ???
+  override protected def dicerClientTlsOptions: Option[TLSOptions] = dicerTlsOptions
+  override protected def dicerServerTlsOptions: Option[TLSOptions] = dicerTlsOptions
+}
+```
+
+## Configuration Fields
+
+All fields are private to the Dicer package and configured via system properties or environment variables.
+
+### Assigner Connection
+
+<ParamField path="assignerHost" type="String" required>
+  **Config key:** `databricks.dicer.assigner.host`
+  
+  The Assigner hostname. Must be set in the Slicelet's environment configuration to enable communication with the Dicer Assigner service.
+  
+  **Default:** `""` (empty string - must be explicitly set)
+</ParamField>
+
+### Slicelet Identity
+
+<ParamField path="sliceletHostNameOpt" type="Option[String]">
+  **Config key:** `databricks.dicer.slicelet.hostname`
+  
+  Hostname that clients can use to connect to this Slicelet host. 
+  
+  **Default:** Value of `POD_IP` environment variable
+  
+  **Example:** In Kubernetes, this is typically set automatically via the downward API
+</ParamField>
+
+<ParamField path="sliceletUuidOpt" type="Option[String]">
+  **Config key:** `databricks.dicer.slicelet.uuid`
+  
+  Unique identifier for this Slicelet instance.
+  
+  **Default:** Value of `POD_UID` environment variable
+  
+  **Example:** In Kubernetes, this is the pod UID set via the downward API
+</ParamField>
+
+<ParamField path="sliceletKubernetesNamespaceOpt" type="Option[String]">
+  **Config key:** `databricks.dicer.slicelet.kubernetesNamespace`
+  
+  Kubernetes namespace where this Slicelet is running.
+  
+  **Default:** Value of `NAMESPACE` environment variable
+</ParamField>
+
+### Rate Limiting
+
+<ParamField path="enableSliceletRateLimiting" type="Boolean">
+  **Config key:** `databricks.dicer.slicelet.enableSliceletRateLimiting`
+  
+  Whether to enable rate limiting for watch requests received by the Slicelet. This helps prevent overload in the event of bugs in the Assigner's watch request flow.
+  
+  Unlike Clerk rate limiting, there are currently no known intentionally misbehaving Slicelet peers, but this feature provides defense against implementation bugs.
+  
+  **Default:** `false`
+  
+  **Scope:** Applies to all Slicelets in the process, not per-target
+</ParamField>
+
+### Internal Settings
+
+<ParamField path="watchFromDataPlane" type="Boolean">
+  **Config key:** `databricks.dicer.client.watchFromDataPlane`
+  
+  Internal Databricks compatibility setting. Not supported in open source.
+  
+  **Default:** `false`
+</ParamField>
+
+## Inherited Configuration
+
+`SliceletConf` extends several traits that provide additional configuration:
+
+### From DicerClientConf
+
+<ParamField path="dicerTlsOptions" type="Option[TLSOptions]" required>
+  TLS options for Dicer client communication. Must be implemented by your service configuration.
+</ParamField>
+
+<ParamField path="dicerClientTlsOptions" type="Option[TLSOptions]">
+  TLS options for connecting to the Assigner. Defaults to `dicerTlsOptions` if not overridden.
+</ParamField>
+
+<ParamField path="dicerServerTlsOptions" type="Option[TLSOptions]">
+  TLS options for the Slicelet's gRPC server. Defaults to `dicerTlsOptions` if not overridden.
+</ParamField>
+
+<ParamField path="watchStubCacheTimeSeconds" type="Int">
+  **Config key:** `databricks.dicer.client.watchStubCacheTimeSeconds`
+  
+  How long to keep unaccessed stubs in the watch cache. Should be longer than the connection idle timeout (60 seconds by default).
+  
+  **Default:** `300` (5 minutes)
+</ParamField>
+
+### From WatchServerConf
+
+Provides configuration for the Slicelet's watch server (inherited from the common watch server implementation).
+
+## Kubernetes Deployment Example
+
+Typical Kubernetes deployment manifest for a Slicelet:
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: my-slicelet-service
+spec:
+  template:
+    spec:
+      containers:
+      - name: service
+        env:
+        # Required: Assigner host
+        - name: DATABRICKS_DICER_ASSIGNER_HOST
+          value: "dicer-assigner.default.svc.cluster.local"
+        
+        # Identity (via downward API)
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        - name: NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        
+        # Optional: Enable rate limiting
+        - name: DATABRICKS_DICER_SLICELET_ENABLESLICELETRATELIMITING
+          value: "true"
+```
+
+## Complete Configuration Example
+
+```scala
+package com.example.myservice
+
+import com.databricks.dicer.external.SliceletConf
+import com.databricks.rpc.tls.TLSOptions
+
+object MyServiceConf extends SliceletConf {
+  // Application-specific configuration
+  val servicePort: Int = configure("myservice.port", 8080)
+  val maxConnections: Int = configure("myservice.maxConnections", 1000)
+  
+  // Required Dicer TLS configuration
+  override protected def dicerTlsOptions: Option[TLSOptions] = {
+    // Your TLS configuration logic
+    Some(TLSOptions(
+      trustStore = "/path/to/truststore",
+      keyStore = "/path/to/keystore"
+    ))
+  }
+  
+  // Optional: Separate TLS for client and server
+  override protected def dicerClientTlsOptions: Option[TLSOptions] = {
+    // Custom client TLS if needed, otherwise inherits dicerTlsOptions
+    dicerTlsOptions
+  }
+  
+  override protected def dicerServerTlsOptions: Option[TLSOptions] = {
+    // Custom server TLS if needed, otherwise inherits dicerTlsOptions
+    dicerTlsOptions
+  }
+}
+```
+
+## Configuration Override Example
+
+For testing or development with custom settings:
+
+```scala
+// In your test configuration
+System.setProperty("databricks.dicer.assigner.host", "localhost:50051")
+System.setProperty("databricks.dicer.slicelet.hostname", "127.0.0.1")
+System.setProperty("databricks.dicer.slicelet.uuid", "test-slicelet-001")
+System.setProperty("databricks.dicer.slicelet.kubernetesNamespace", "test")
+System.setProperty("databricks.dicer.slicelet.enableSliceletRateLimiting", "true")
+```
+
+## Best Practices
+
+1. **Always set assignerHost** - The Slicelet cannot function without connecting to an Assigner
+2. **Use Kubernetes downward API** - Let Kubernetes automatically populate POD_IP, POD_UID, and NAMESPACE
+3. **Implement TLS properly** - Don't return `None` for production deployments
+4. **Consider rate limiting** - Enable if you've experienced issues with watch request floods
+5. **Keep default cache timeout** - 5 minutes works well for most deployments
+
+## Troubleshooting
+
+### Slicelet can't connect to Assigner
+
+**Symptom:** Connection refused or timeout errors
+
+**Check:**
+- Is `assignerHost` set correctly?
+- Is the Assigner service accessible from the Slicelet's network?
+- Are TLS certificates valid?
+
+### Identity issues in Kubernetes
+
+**Symptom:** Slicelet not properly identified in assignments
+
+**Check:**
+- Are POD_IP, POD_UID, and NAMESPACE environment variables set?
+- Is the downward API configured in the pod spec?
+
+### Watch connection instability
+
+**Symptom:** Frequent watch reconnections
+
+**Consider:**
+- Enabling rate limiting with `enableSliceletRateLimiting`
+- Increasing `watchStubCacheTimeSeconds` if connections are being dropped too quickly
+
+## Related
+
+- [ClerkConf](/api/configuration/clerk-config) - Configuration for Dicer clients
+- [Slicelet API](/api/core/slicelet) - Slicelet runtime interface
+- [Deployment Guide](/guides/deployment) - Production deployment patterns

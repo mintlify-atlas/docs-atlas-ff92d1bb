@@ -1,80 +1,386 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: Quickstart
+description: Get Dicer running in minutes with a hands-on demo
 ---
 
-## Get started in three steps
+This quickstart guide walks you through deploying Dicer locally using the demo application—a distributed in-memory key-value cache service that showcases Dicer's auto-sharding capabilities.
 
-Get your documentation site running locally and make your first customization.
+## What You'll Build
 
-### Step 1: Set up your local environment
+By the end of this guide, you'll have a working Dicer environment with:
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+- **Dicer Assigner**: Control plane that generates and distributes shard assignments
+- **Demo Server** (2 replicas): Sharded cache service using the Slicelet library
+- **Demo Client**: Application using the Clerk library to route requests to the correct server
 
-### Step 2: Deploy your changes
+The demo simulates a real-world scenario with 10,000 keys, shifting load patterns, and automatic rebalancing.
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+## Prerequisites
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+Install the following tools before starting:
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+<Steps>
+  <Step title="Install KIND (Kubernetes in Docker)">
+    KIND provides a local Kubernetes cluster for testing:
 
-### Step 3: Go live
+    ```bash
+    curl -Lo ./kind https://kind.sigs.k8s.io/dl/v0.20.0/kind-linux-amd64
+    chmod +x ./kind
+    sudo mv ./kind /usr/local/bin/kind
+    ```
+  </Step>
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+  <Step title="Install Helm">
+    Helm manages Kubernetes applications:
 
-## Next steps
+    ```bash
+    curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+    ```
+  </Step>
 
-Now that you have your docs running, explore these key features:
+  <Step title="Install Bazelisk">
+    Bazelisk ensures you're using the correct Bazel version:
+
+    ```bash
+    curl -Lo ./bazelisk https://github.com/bazelbuild/bazelisk/releases/latest/download/bazelisk-linux-amd64
+    chmod +x ./bazelisk
+    sudo mv ./bazelisk /usr/local/bin/bazelisk
+    ```
+  </Step>
+
+  <Step title="Verify Docker">
+    Ensure Docker is installed and running:
+
+    ```bash
+    docker ps
+    ```
+  </Step>
+</Steps>
+
+<Info>
+  For detailed installation instructions on Linux amd64, see `dicer/demo/scripts/install_amd64.sh` in the repository.
+</Info>
+
+## Deploy the Demo
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/databricks/dicer.git
+    cd dicer
+    ```
+  </Step>
+
+  <Step title="Run the setup script">
+    The setup script handles everything: creating the cluster, building binaries, and deploying services.
+
+    ```bash
+    dicer/demo/scripts/setup.sh
+    ```
+
+    This script will:
+    - Create a KIND cluster named `dicer-demo`
+    - Build Dicer Assigner, demo server, and client binaries with Bazel
+    - Build and load Docker images into KIND
+    - Deploy all services with Helm
+
+    <Note>
+      The initial build may take 5-10 minutes as Bazel downloads dependencies.
+    </Note>
+  </Step>
+
+  <Step title="Verify deployment">
+    Check that all pods are running:
+
+    ```bash
+    # Check Assigner
+    kubectl get pods -n dicer-assigner
+
+    # Check Demo Server (should show 2 replicas)
+    kubectl get pods -n demo-server
+
+    # Check Demo Client
+    kubectl get pods -n demo-client
+    ```
+
+    Expected output: All pods should show `STATUS=Running`. It may take 30-60 seconds for all pods to reach this state.
+  </Step>
+
+  <Step title="Watch the demo in action">
+    View the demo client making requests:
+
+    ```bash
+    kubectl logs -n demo-client -l app=demo-client --tail=20 -f
+    ```
+
+    You should see logs like:
+
+    ```
+    Request #1234: Op=GET, Key=42, Value=Some(Value-42-1709741234567), Latency=15ms
+    Request #1235: Op=PUT, Key=7891, Value=Value-7891-1709741234890, Latency=12ms
+    Request #1236: Op=DELETE, Key=123, Latency=8ms
+    ```
+  </Step>
+</Steps>
+
+## Understanding the Demo
+
+### Demo Architecture
+
+The demo consists of three services running in separate namespaces:
+
+```
+┌─────────────────┐
+│  Demo Client    │
+│  (Clerk)        │
+└────────┬────────┘
+         │
+         │ Routes requests
+         │ using assignments
+         ▼
+┌─────────────────┐      ┌─────────────────┐
+│  Demo Server 1  │      │  Demo Server 2  │
+│  (Slicelet)     │      │  (Slicelet)     │
+└────────┬────────┘      └────────┬────────┘
+         │                        │
+         │ Reports health & load  │
+         │                        │
+         └────────┬───────────────┘
+                  ▼
+         ┌─────────────────┐
+         │ Dicer Assigner  │
+         │ (Control Plane) │
+         └─────────────────┘
+```
+
+### Request Flow
+
+<Steps>
+  <Step title="Key hashing">
+    The client wants to get the value for key `42`. Both client and server use FarmHash to convert this to a SliceKey:
+
+    ```scala
+    def toSliceKey(key: Int): SliceKey = {
+      val keyBytes: Array[Byte] = Ints.toByteArray(key)
+      SliceKey(keyBytes, IntKeyHashFunction)
+    }
+    ```
+  </Step>
+
+  <Step title="Clerk lookup">
+    The Clerk maintains a cached assignment and looks up which server owns the SliceKey range containing key `42`:
+
+    ```scala
+    clerk.getStubForKey(sliceKey) match {
+      case Some(stub) =>
+        val response = stub.getValue(GetValueRequestP(key = Some(42)))
+      case None =>
+        // No server available for this key
+    }
+    ```
+  </Step>
+
+  <Step title="Server processing">
+    The server receives the request and:
+    1. Creates a SliceKeyHandle to check assignment
+    2. Serves from in-memory cache
+    3. Reports load to Dicer
+
+    ```scala
+    val handle: SliceKeyHandle = slicelet.createHandle(sliceKey)
+    if (!handle.isAssignedContinuously) {
+      // Log warning - may be stale assignment
+    }
+    handle.incrementLoadBy(100)  // Report load to Dicer
+    val value = cache.getIfPresent(key)
+    handle.close()
+    ```
+  </Step>
+
+  <Step title="Load balancing">
+    The Assigner continuously monitors server health and load, adjusting assignments to keep servers balanced.
+  </Step>
+</Steps>
+
+## Try Common Scenarios
+
+### Observe Load Shifting
+
+The demo client automatically shifts load patterns every 60 seconds. Watch Dicer rebalance:
+
+```bash
+kubectl logs --tail=50 -f -n demo-server -l app=demo-server
+```
+
+You'll see logs like:
+```
+Assignment updated - Added: [[abc..def)], Removed: [[123..456)]. Currently assigned 5 slices.
+```
+
+### Simulate Pod Failure
+
+Kill a server pod to see Dicer's crash detection:
+
+```bash
+# Delete a random server pod
+kubectl delete pod -n demo-server -l app=demo-server --force \
+  $(kubectl get pods -n demo-server -l app=demo-server -o name | head -n1)
+
+# Watch Assigner reassign keys to remaining server
+kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+```
+
+Open http://localhost:7777 to view the Assigner's debug interface and see the assignment update.
+
+<Warning>
+  Dicer's health timeout is 30 seconds. Keys will be reassigned to healthy servers after this period.
+</Warning>
+
+### Scale the Service
+
+Increase the number of server replicas:
+
+<Steps>
+  <Step title="Edit the values file">
+    Open `dicer/demo/deploy/helm/demo-server/values.yaml` and change:
+
+    ```yaml
+    replicaCount: 4  # Changed from 2
+    ```
+  </Step>
+
+  <Step title="Apply the change">
+    ```bash
+    dicer/demo/scripts/setup.sh
+    ```
+  </Step>
+
+  <Step title="Watch keys being rebalanced">
+    ```bash
+    kubectl logs -n demo-server -l app=demo-server -f
+    ```
+
+    You'll see Dicer redistributing slices across all 4 servers.
+  </Step>
+</Steps>
+
+### Test Rolling Restart
+
+Trigger a rolling restart to see zero-downtime in action:
+
+```bash
+# Start rolling restart
+kubectl rollout restart deployment/demo-server -n demo-server
+
+# In another terminal, verify no client errors
+kubectl logs --tail=50 -f -n demo-client deployment/demo-client
+```
+
+The client should continue making successful requests throughout the restart. Dicer proactively moves slices away from terminating pods before they shut down.
+
+## Optional: Enable TLS
+
+Run the demo with mutual TLS authentication:
+
+```bash
+dicer/demo/scripts/setup.sh --ssl
+```
+
+This generates self-signed certificates and enables TLS for all communication between:
+- Client → Server
+- Server → Assigner
+- Client → Assigner (via Server)
+
+## Explore Further
+
+Now that you have Dicer running:
+
+<Card title="View Debug Interface" icon="bug" href="#debug-interface">
+  Access the Assigner's debug UI:
+  ```bash
+  kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+  ```
+  Then open http://localhost:7777
+</Card>
+
+<Card title="Check Metrics" icon="chart-line" href="/operations/monitoring">
+  Both Slicelets and the Assigner expose Prometheus metrics on port 7777
+</Card>
+
+<Card title="Review Source Code" icon="code">
+  - Demo Server: `dicer/demo/src/server/DemoServerMain.scala`
+  - Demo Client: `dicer/demo/src/client/DemoClientMain.scala`
+  - Common utilities: `dicer/demo/src/common/DemoCommon.scala`
+</Card>
+
+## Clean Up
+
+When you're done, delete the demo cluster:
+
+```bash
+dicer/demo/scripts/cleanup.sh
+```
+
+This removes the KIND cluster and all resources.
+
+## Next Steps
 
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Architecture" icon="sitemap" href="/architecture">
+    Deep dive into how Dicer works
+  </Card>
+  <Card title="Integration Guide" icon="plug" href="/integration/server-integration">
+    Integrate Dicer with your service
+  </Card>
+  <Card title="Configuration" icon="sliders" href="/api/configuration/target-config">
+    Configure Dicer for production
+  </Card>
+  <Card title="Best Practices" icon="star" href="/operations/best-practices">
+    Learn production deployment patterns
+  </Card>
 </CardGroup>
 
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>
+## Troubleshooting
+
+### Pods Not Starting
+
+Check pod details:
+```bash
+kubectl describe pod -n demo-server <pod-name>
+```
+
+Common issues:
+- Image not loaded into KIND: Re-run `setup.sh`
+- Resource constraints: KIND may need more memory
+
+### Connection Errors
+
+Verify services and endpoints:
+```bash
+kubectl get svc -n dicer-assigner
+kubectl get endpoints -n demo-server demo-server
+```
+
+### Build Failures
+
+If Bazel build fails:
+```bash
+# Clean build cache
+bazelisk clean --expunge
+
+# Retry build
+bazelisk build //...
+```
+
+### View All Logs
+
+```bash
+# Assigner logs
+kubectl logs -n dicer-assigner -l app=dicer-assigner -f
+
+# Server logs
+kubectl logs -n demo-server -l app=demo-server -f
+
+# Client logs
+kubectl logs -n demo-client -l app=demo-client -f
+```

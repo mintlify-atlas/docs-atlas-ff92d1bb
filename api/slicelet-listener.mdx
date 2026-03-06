@@ -1,0 +1,279 @@
+---
+title: SliceletListener
+description: Interface for receiving notifications when slice assignments change
+---
+
+## Overview
+
+The `SliceletListener` trait allows application servers to be informed when Dicer reassigns slice keys. When a listener is registered with a Slicelet, it receives callbacks whenever the assignment changes.
+
+Listeners are useful for:
+- Loading/unloading state when keys are assigned/unassigned
+- Tracking assignment history for metrics and debugging
+- Preloading data for newly assigned keys
+- Cleaning up resources for unassigned keys
+
+## Implementing the Trait
+
+```scala
+import com.databricks.dicer.external.{SliceletListener, Slicelet, Slice}
+
+class MyListener(slicelet: Slicelet) extends SliceletListener {
+  override def onAssignmentUpdated(): Unit = {
+    val assignedSlices = slicelet.assignedSlices
+    // Handle assignment changes
+  }
+}
+```
+
+## Methods
+
+### onAssignmentUpdated
+
+Called whenever the assignment of slice keys to servers changes.
+
+```scala
+def onAssignmentUpdated(): Unit
+```
+
+#### Behavior
+
+<Info>
+  - This method might be called spuriously when there have been no actual changes since the previous call
+  - Calls are guaranteed to be serial: `onAssignmentUpdated()` will not be called until the previous call returns
+  - The listener can query `Slicelet.assignedSlices` to determine current assignments
+</Info>
+
+#### Example
+
+```scala
+override def onAssignmentUpdated(): Unit = {
+  val assignedSlices = slicelet.assignedSlices
+  logger.info(s"Assignment changed. Now assigned ${assignedSlices.size} slices")
+  
+  // Process the new assignment
+  assignedSlices.foreach { slice =>
+    logger.debug(s"Assigned slice: ${slice.lowInclusive} to ${slice.highExclusive}")
+  }
+}
+```
+
+## Tracking Assignment Changes
+
+To detect which keys were added or removed, use Guava's `RangeSet` data structures:
+
+### Recommended Pattern
+
+```scala
+import com.google.common.collect.{ImmutableRangeSet, Range}
+import scala.collection.JavaConverters.asJavaIterable
+import com.databricks.dicer.external.{InfinitySliceKey, Slice, SliceKey}
+
+class MyListener(slicelet: Slicelet) extends SliceletListener {
+  
+  // Track the currently assigned ranges
+  private var assignedRanges: ImmutableRangeSet[SliceKey] = 
+    ImmutableRangeSet.of[SliceKey]()
+  
+  /** Converts a Slice to a Guava Range */
+  private def sliceToRange(slice: Slice): Range[SliceKey] = {
+    slice.highExclusive match {
+      case highExclusive: SliceKey => 
+        Range.closedOpen(slice.lowInclusive, highExclusive)
+      case InfinitySliceKey => 
+        Range.atLeast(slice.lowInclusive)
+    }
+  }
+  
+  override def onAssignmentUpdated(): Unit = {
+    // Convert assigned slices to an ImmutableRangeSet
+    val assignedSlices = slicelet.assignedSlices
+    val currentAssignedRanges = ImmutableRangeSet.copyOf(
+      asJavaIterable(assignedSlices.map(sliceToRange))
+    )
+    
+    // Swap current assigned ranges
+    val previousAssignedRanges = this.assignedRanges
+    this.assignedRanges = currentAssignedRanges
+    
+    // Calculate differences
+    val removed = previousAssignedRanges.difference(currentAssignedRanges)
+    val added = currentAssignedRanges.difference(previousAssignedRanges)
+    
+    // Unload ranges that were removed
+    unload(removed)
+    
+    // Load ranges that were added
+    load(added)
+  }
+  
+  private def load(ranges: ImmutableRangeSet[SliceKey]): Unit = {
+    // Load state for newly assigned keys
+  }
+  
+  private def unload(ranges: ImmutableRangeSet[SliceKey]): Unit = {
+    // Clean up state for unassigned keys
+  }
+}
+```
+
+<Note>
+  Use the `grpc_shaded` version of Guava, which supports the `difference` operation and has a stable Range API.
+</Note>
+
+## Demo Server Example
+
+Here's a complete example from the Dicer demo server:
+
+```scala
+import com.databricks.caching.util.PrefixLogger
+import com.databricks.dicer.external.{InfinitySliceKey, Slice, SliceKey, Slicelet, SliceletListener}
+import com.google.common.collect.{ImmutableRangeSet, Range}
+import scala.collection.JavaConverters.asJavaIterable
+
+class DemoSliceletListener(slicelet: Slicelet) extends SliceletListener {
+  
+  private val logger = PrefixLogger.create(getClass, "")
+  
+  /**
+   * The ranges assigned to this Slicelet. The listener is guaranteed to be
+   * called serially, so we don't need a lock.
+   */
+  private var assignedRanges: ImmutableRangeSet[SliceKey] = 
+    ImmutableRangeSet.of[SliceKey]()
+  
+  private def sliceToRange(slice: Slice): Range[SliceKey] = {
+    slice.highExclusive match {
+      case highExclusive: SliceKey => 
+        Range.closedOpen(slice.lowInclusive, highExclusive)
+      case InfinitySliceKey => 
+        Range.atLeast(slice.lowInclusive)
+    }
+  }
+  
+  override def onAssignmentUpdated(): Unit = {
+    val assignedSlices: Seq[Slice] = slicelet.assignedSlices
+    val currentAssignedRanges: ImmutableRangeSet[SliceKey] =
+      ImmutableRangeSet.copyOf(asJavaIterable(assignedSlices.map(sliceToRange)))
+    
+    val previousAssignedRanges: ImmutableRangeSet[SliceKey] = this.assignedRanges
+    this.assignedRanges = currentAssignedRanges
+    
+    val removed: ImmutableRangeSet[SliceKey] =
+      previousAssignedRanges.difference(currentAssignedRanges)
+    val added: ImmutableRangeSet[SliceKey] =
+      currentAssignedRanges.difference(previousAssignedRanges)
+    
+    logger.info(
+      s"Assignment updated - Added: $added, Removed: $removed. " +
+      s"Currently assigned ${assignedSlices.size} slices."
+    )
+  }
+}
+```
+
+## Registering a Listener
+
+Pass the listener when starting the Slicelet:
+
+```scala
+val slicelet = Slicelet(conf, target)
+val listener = new MyListener(slicelet)
+
+slicelet.start(selfPort = 8080, listenerOpt = Some(listener))
+```
+
+### Complete Setup Example
+
+```scala
+import com.databricks.dicer.external.{Slicelet, SliceletConf, SliceletListener, Target}
+
+class DemoServerMain {
+  def main(): Unit = {
+    val conf: SliceletConf = new MySliceletConf()
+    val target = Target("my-service")
+    
+    // Create Slicelet
+    val slicelet = Slicelet(conf, target)
+    
+    // Create listener
+    val listener = new DemoSliceletListener(slicelet)
+    
+    // Start gRPC server
+    val server = startGrpcServer(slicelet)
+    
+    // Start Slicelet with listener
+    slicelet.start(selfPort = 8080, Some(listener))
+    
+    server.awaitTermination()
+  }
+}
+```
+
+## Thread Safety and Concurrency
+
+<Check>
+  - `onAssignmentUpdated()` is called serially - no concurrent calls
+  - No need for internal locking in the listener for assignment tracking
+  - However, if the listener accesses shared state with request handlers, proper synchronization is required
+</Check>
+
+### Example with Synchronization
+
+```scala
+import java.util.concurrent.locks.ReentrantReadWriteLock
+
+class ThreadSafeListener(slicelet: Slicelet) extends SliceletListener {
+  private val lock = new ReentrantReadWriteLock()
+  private var assignedRanges: ImmutableRangeSet[SliceKey] = 
+    ImmutableRangeSet.of[SliceKey]()
+  
+  override def onAssignmentUpdated(): Unit = {
+    lock.writeLock().lock()
+    try {
+      // Update assignment state
+      val assignedSlices = slicelet.assignedSlices
+      assignedRanges = ImmutableRangeSet.copyOf(
+        asJavaIterable(assignedSlices.map(sliceToRange))
+      )
+    } finally {
+      lock.writeLock().unlock()
+    }
+  }
+  
+  def isKeyAssigned(key: SliceKey): Boolean = {
+    lock.readLock().lock()
+    try {
+      assignedRanges.contains(key)
+    } finally {
+      lock.readLock().unlock()
+    }
+  }
+}
+```
+
+## Best Practices
+
+<CardGroup cols={2}>
+  <Card title="Keep It Fast" icon="gauge-high">
+    `onAssignmentUpdated()` blocks assignment processing. Keep implementations fast and avoid blocking I/O.
+  </Card>
+  
+  <Card title="Use RangeSets" icon="square-sliders">
+    Leverage Guava's `RangeSet` for efficient range-based operations and difference calculations.
+  </Card>
+  
+  <Card title="Handle Spurious Calls" icon="rotate">
+    The method may be called when nothing changed. Ensure your implementation handles this gracefully.
+  </Card>
+  
+  <Card title="Preload State" icon="database">
+    Use the listener to preload data for newly assigned keys to reduce request latency.
+  </Card>
+</CardGroup>
+
+## See Also
+
+- [Slicelet](/api/slicelet) - Register listeners and query assignments
+- [SliceKeyHandle](/api/slice-key-handle) - Check key ownership in request handlers
+- [Quickstart Guide](/quickstart) - Complete setup example

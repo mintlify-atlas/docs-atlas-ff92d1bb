@@ -1,0 +1,202 @@
+---
+title: "Overview"
+description: "Understanding Dicer's sharding model and core architecture"
+---
+
+## Dicer's Sharding Model
+
+Dicer models an application as serving requests or performing work associated with a **logical key**. For example, a service that serves user profiles might use user IDs as its keys. Dicer shards the application by continuously generating an assignment of keys to pods to keep the service highly available and load balanced.
+
+<Frame>
+  <img src="https://raw.githubusercontent.com/databricks/dicer/main/docs/images/dicer-assignment.png" alt="Dicer Assignment" />
+</Frame>
+
+## Core Architecture
+
+Dicer operates on a simple yet powerful model where the **key space is partitioned into ranges** and these ranges are dynamically assigned to resources (pods).
+
+<CardGroup cols={3}>
+  <Card title="Targets" icon="bullseye" href="/concepts/targets">
+    Service identifiers that Dicer auto-shards
+  </Card>
+  <Card title="Slices" icon="layer-group" href="/concepts/slices-and-assignments">
+    Contiguous key ranges assigned to resources
+  </Card>
+  <Card title="SliceKeys" icon="key" href="/concepts/slice-keys">
+    Hashed representation of application keys
+  </Card>
+</CardGroup>
+
+## How It Works
+
+### 1. Key Mapping
+
+Your application maps each key in its key space to a **SliceKey** using a hash function. This ensures keys are evenly distributed across the key space.
+
+```scala
+import com.google.common.hash.Hashing
+
+object Fingerprint extends SliceKeyFunction {
+  override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+    Hashing.farmHashFingerprint64().hashBytes(applicationKey).asBytes
+  }
+}
+
+// Map your application key to a SliceKey
+val userKey = "user-12345"
+val sliceKey = SliceKey(userKey, Fingerprint)
+```
+
+### 2. Key Space Partitioning
+
+Dicer partitions the SliceKey space into **contiguous ranges called slices**. Each slice covers a portion of the key space:
+
+```scala
+// A slice represents a range [lowInclusive .. highExclusive)
+val slice = Slice(
+  lowInclusive = SliceKey("A", hashFunc),
+  highExclusive = SliceKey("M", hashFunc)
+)
+
+// Check if a key belongs to this slice
+val key = SliceKey("user-12345", hashFunc)
+if (slice.contains(key)) {
+  // This key is assigned to this slice
+}
+```
+
+### 3. Dynamic Assignment
+
+The **Assigner** service continuously generates assignments that map slices to resources. Slices are automatically:
+
+<AccordionGroup>
+  <Accordion title="Split" icon="scissors">
+    When a slice becomes overloaded, Dicer splits it into smaller slices that can be distributed across multiple pods.
+  </Accordion>
+  <Accordion title="Merged" icon="merge">
+    Underutilized slices are merged together to reduce overhead and improve efficiency.
+  </Accordion>
+  <Accordion title="Replicated" icon="copy">
+    Hot slices can be replicated across multiple pods for read-heavy workloads.
+  </Accordion>
+  <Accordion title="Isolated" icon="fire">
+    Extremely hot keys can be isolated into their own dedicated slice for individual handling.
+  </Accordion>
+</AccordionGroup>
+
+## Key Components
+
+Dicer consists of three main components working together:
+
+### Assigner (Control Plane)
+
+The Assigner service is the brain of Dicer:
+- Gathers signals from all targets (load, health, termination notices)
+- Generates optimal assignments based on real-time data
+- Distributes assignments to Slicelets and Clerks
+- Multi-tenant: serves all targets in a region
+- Highly available with built-in redundancy
+
+### Slicelet (Server Library)
+
+Integrated into your service's servers:
+- Watches the Assigner for assignment updates
+- Caches assignments locally for fast lookups
+- Notifies your application when assigned slices change
+- Reports load information to the Assigner
+- Handles graceful shutdown for zero-downtime deployments
+
+```scala
+import com.databricks.dicer.external.{Slicelet, SliceletListener}
+
+class MyService extends SliceletListener {
+  val slicelet = Slicelet.create(
+    target = Target("my-service"),
+    listener = this
+  )
+
+  override def onSlicesAdded(slices: Set[Slice]): Unit = {
+    // Handle new slice assignments
+  }
+
+  override def onSlicesRemoved(slices: Set[Slice]): Unit = {
+    // Handle slice removal
+  }
+}
+```
+
+### Clerk (Client Library)
+
+Integrated into your service's clients:
+- Consults cached assignments to route requests
+- Determines which pod to send requests to for a given key
+- Sub-microsecond lookup performance on the critical path
+- Automatically updates when assignments change
+
+```scala
+import com.databricks.dicer.external.Clerk
+
+val clerk = Clerk.create(Target("my-service"))
+
+// Route a request for a specific key
+val key = SliceKey("user-12345", hashFunc)
+val podAddress = clerk.lookup(key)
+// Send your RPC to podAddress
+```
+
+## The Complete Flow
+
+<Steps>
+  <Step title="Client receives request">
+    Your client receives a request for a specific application key (e.g., `user-12345`)
+  </Step>
+  <Step title="Map to SliceKey">
+    The client maps the application key to a SliceKey using a hash function
+  </Step>
+  <Step title="Lookup assignment">
+    The Clerk looks up which pod is assigned the slice containing this SliceKey
+  </Step>
+  <Step title="Route request">
+    The client sends the request to the assigned pod
+  </Step>
+  <Step title="Server processes">
+    The server's Slicelet confirms it owns the slice and processes the request with co-located state
+  </Step>
+  <Step title="Continuous optimization">
+    The Assigner monitors load and health, adjusting assignments as needed
+  </Step>
+</Steps>
+
+## Benefits of This Model
+
+<CardGroup cols={2}>
+  <Card title="Locality" icon="location-dot">
+    State is co-located with computation, eliminating network hops and serialization overhead
+  </Card>
+  <Card title="Scalability" icon="arrows-up-to-line">
+    Operates efficiently on key ranges rather than individual keys, scaling to billions of keys
+  </Card>
+  <Card title="Flexibility" icon="wrench">
+    Slice boundaries adapt dynamically to changing load patterns
+  </Card>
+  <Card title="Availability" icon="shield-check">
+    Continuous reassignment ensures high availability during failures and deployments
+  </Card>
+</CardGroup>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Targets" icon="bullseye" href="/concepts/targets">
+    Learn how to identify and configure your sharded service
+  </Card>
+  <Card title="Slices & Assignments" icon="layer-group" href="/concepts/slices-and-assignments">
+    Understand how Dicer partitions and assigns key ranges
+  </Card>
+  <Card title="SliceKey Details" icon="key" href="/concepts/slice-keys">
+    Deep dive into SliceKey representation and hash functions
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Get started with Dicer in your application
+  </Card>
+</CardGroup>

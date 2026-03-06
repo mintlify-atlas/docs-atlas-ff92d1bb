@@ -1,0 +1,432 @@
+---
+title: "SliceKeys"
+description: "Understanding SliceKey representation, hash functions, and efficient key comparison"
+---
+
+## What is a SliceKey?
+
+A **SliceKey** is Dicer's representation of an application key as an immutable sequence of bytes. SliceKeys are created by applying a hash function to your application keys to ensure even distribution across the key space.
+
+```scala
+import com.databricks.dicer.external.{SliceKey, SliceKeyFunction}
+
+// Transform your application key to a SliceKey
+val applicationKey = "user-12345"
+val sliceKey = SliceKey(applicationKey, hashFunction)
+```
+
+## SliceKey Structure
+
+The `SliceKey` class encapsulates the hashed byte representation:
+
+```scala
+final class SliceKey private (val bytes: ByteString)
+    extends AnyRef with HighSliceKey {
+
+  /** First 8 bytes formatted as big-endian Long for fast comparison */
+  private val bytesPrefix: Long = ...
+
+  /** Compare this SliceKey with another */
+  def compare(that: SliceKey): Int
+
+  /** Human-readable representation */
+  override def toString: String
+}
+```
+
+<Note>
+  SliceKeys are **immutable** and use Protobuf's `ByteString` for efficient memory management.
+</Note>
+
+## SliceKey Functions
+
+To create SliceKeys, you must provide a `SliceKeyFunction` that transforms application keys into a uniform distribution of bytes:
+
+```scala
+trait SliceKeyFunction {
+  /** Given an application key, returns the bytes for the corresponding SliceKey */
+  def apply(applicationKey: Array[Byte]): Array[Byte]
+}
+```
+
+### Recommended: FarmHash Fingerprint64
+
+Dicer recommends using **FarmHash Fingerprint64**, a high-quality, non-cryptographic hash function that produces 8-byte (64-bit) fingerprints:
+
+```scala
+import com.google.common.hash.Hashing
+import com.databricks.dicer.external.SliceKeyFunction
+
+object Fingerprint64 extends SliceKeyFunction {
+  override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+    Hashing.farmHashFingerprint64()
+      .hashBytes(applicationKey)
+      .asBytes
+  }
+}
+
+// Use it to create SliceKeys
+val key = SliceKey("user-12345".getBytes, Fingerprint64)
+println(key)  // 0x1a2b3c4d5e6f7890 (example hex output)
+```
+
+<Tip>
+  FarmHash produces excellent distribution, is fast to compute, and generates compact 8-byte keys that optimize Dicer's performance.
+</Tip>
+
+### Why Hash Functions?
+
+Hashing application keys serves several critical purposes:
+
+<CardGroup cols={2}>
+  <Card title="Uniform Distribution" icon="chart-scatter">
+    Hash functions spread keys evenly across the key space, preventing hot spots and enabling balanced load distribution.
+  </Card>
+  <Card title="Anonymization" icon="shield">
+    Hash values don't reveal the original application keys, providing a layer of privacy.
+  </Card>
+  <Card title="Fixed Size" icon="ruler">
+    Variable-length application keys become fixed-size (e.g., 8-byte) SliceKeys, optimizing comparison and storage.
+  </Card>
+  <Card title="Deterministic" icon="repeat">
+    The same application key always produces the same SliceKey, ensuring consistent routing.
+  </Card>
+</CardGroup>
+
+## Creating SliceKeys
+
+### From String Keys
+
+```scala
+import com.databricks.dicer.external.SliceKey
+
+// Automatically converts string to UTF-8 bytes
+val key1 = SliceKey("user-12345", Fingerprint64)
+val key2 = SliceKey("order-67890", Fingerprint64)
+
+println(key1)  // 0x1a2b3c4d5e6f7890
+println(key2)  // 0x9f8e7d6c5b4a3210
+```
+
+### From Byte Arrays
+
+```scala
+import java.nio.charset.StandardCharsets
+
+// Manual byte array conversion
+val applicationKey = "user-12345".getBytes(StandardCharsets.UTF_8)
+val sliceKey = SliceKey(applicationKey, Fingerprint64)
+```
+
+### The Minimum Key
+
+Dicer provides a special minimum key that sorts before all other keys:
+
+```scala
+import com.databricks.dicer.external.SliceKey
+
+val minKey = SliceKey.MIN  // Empty byte string
+assert(minKey < anyOtherKey)  // Always true
+```
+
+## SliceKey Comparison
+
+SliceKeys implement **unsigned lexicographic comparison** of their byte sequences. Dicer optimizes this with a two-stage process:
+
+### Stage 1: Prefix Comparison (Fast Path)
+
+```scala
+// First 8 bytes are cached as a Long for O(1) comparison
+private val bytesPrefix: Long = {
+  val len: Int = bytes.size()
+  @inline def byteAt(i: Int): Long =
+    if (i < len) bytes.byteAt(i) & 0xff else 0
+
+  byteAt(0) << 56 | byteAt(1) << 48 | byteAt(2) << 40 | byteAt(3) << 32 |
+  byteAt(4) << 24 | byteAt(5) << 16 | byteAt(6) << 8  | byteAt(7)
+}
+
+def compare(that: SliceKey): Int = {
+  // Fast comparison of first 8 bytes as unsigned Longs
+  val comparePrefixResult =
+    java.lang.Long.compareUnsigned(this.bytesPrefix, that.bytesPrefix)
+
+  if (comparePrefixResult != 0) {
+    return comparePrefixResult  // 99% of cases exit here
+  }
+
+  // ... full byte-by-byte comparison only if prefixes match
+}
+```
+
+### Stage 2: Full Comparison (Slow Path)
+
+Only when prefixes match:
+
+```scala
+// Handle keys <= 8 bytes
+if (this.bytes.size() <= 8 || that.bytes.size() <= 8) {
+  return this.bytes.size().compareTo(that.bytes.size())
+}
+
+// Full lexicographic comparison for keys > 8 bytes
+ByteString.unsignedLexicographicalComparator().compare(this.bytes, that.bytes)
+```
+
+<Note>
+  For 8-byte SliceKeys (recommended), the comparison is extremely fast: just a single unsigned Long comparison.
+</Note>
+
+## SliceKey Formatting
+
+SliceKeys have intelligent string representations based on their length:
+
+### 8-Byte Keys (Standard)
+
+```scala
+val key = SliceKey("user-12345", Fingerprint64)
+println(key)  // 0x1a2b3c4d5e6f7890
+
+// Fixed-width hex encoding of the 64-bit fingerprint
+// Always 16 hex digits with leading zeros
+```
+
+### 9-Byte Keys (Hot Key Boundaries)
+
+```scala
+// When Dicer isolates a hot key, it adds a \0 suffix
+val hotKeyHigh = /* created by Dicer internally */
+println(hotKeyHigh)  // 0x1a2b3c4d5e6f7890\0
+
+// This creates a minimal range for exactly one key:
+// [0x1a2b3c4d5e6f7890 .. 0x1a2b3c4d5e6f7890\0)
+```
+
+### Other Lengths (Non-Standard)
+
+```scala
+// Keys that aren't 8 or 9 bytes show escaped representation
+val unusualKey = SliceKey("short", identityFunction)
+println(unusualKey)  // "short" (with escaping for non-ASCII)
+```
+
+## Advanced: Custom SliceKey Functions
+
+While FarmHash is recommended, you can implement custom hash functions:
+
+```scala
+import com.databricks.dicer.external.SliceKeyFunction
+import java.security.MessageDigest
+
+// Example: MD5 hash (for illustration; FarmHash is better)
+object MD5Hash extends SliceKeyFunction {
+  override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+    val md = MessageDigest.getInstance("MD5")
+    md.digest(applicationKey).take(8)  // Take first 8 bytes
+  }
+}
+
+// Example: Identity function (not recommended for production)
+object IdentityFunction extends SliceKeyFunction {
+  override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+    applicationKey  // No hashing
+  }
+}
+```
+
+<Warning>
+  Identity functions (no hashing) are **not recommended for production** as they can lead to poor load distribution. Use them only for testing or when your application keys are already uniformly distributed.
+</Warning>
+
+### Requirements for Custom Functions
+
+<AccordionGroup>
+  <Accordion title="Determinism" icon="repeat">
+    The same input must always produce the same output.
+  </Accordion>
+  <Accordion title="Uniform Distribution" icon="chart-scatter">
+    Output should be evenly distributed across the byte space to avoid hot spots.
+  </Accordion>
+  <Accordion title="Performance" icon="bolt">
+    Will be called on the critical path; must be fast (microseconds).
+  </Accordion>
+  <Accordion title="Fixed Size Recommended" icon="ruler">
+    8-byte output is optimal for Dicer's comparison algorithm.
+  </Accordion>
+</AccordionGroup>
+
+## Performance Characteristics
+
+### Memory Efficiency
+
+```
+SliceKey with 8-byte hash:
+- ByteString: ~32 bytes overhead + 8 bytes data = ~40 bytes
+- bytesPrefix cache: 8 bytes (Long)
+- Total: ~48 bytes per SliceKey
+```
+
+### Comparison Performance
+
+```
+Comparison operations:
+- Same prefix: 1 Long comparison = O(1), ~1-2ns
+- Different prefix: 1 Long comparison + byte-by-byte = O(n), ~10-20ns for 8 bytes
+- Average: ~2-5ns (99% hit fast path)
+```
+
+### Creation Performance
+
+```
+SliceKey creation:
+- FarmHash64 computation: ~10-50ns depending on key length
+- ByteString allocation: ~20-30ns
+- Total: ~30-80ns per SliceKey
+```
+
+<Tip>
+  These performance characteristics make SliceKey operations suitable for high-throughput critical paths, handling millions of operations per second.
+</Tip>
+
+## Working with SliceKeys
+
+### Application Key Mapping Pattern
+
+```scala
+import com.databricks.dicer.external.{SliceKey, SliceKeyFunction}
+import com.google.common.hash.Hashing
+
+class MyService {
+  // Define your hash function once
+  private object HashFunc extends SliceKeyFunction {
+    override def apply(applicationKey: Array[Byte]): Array[Byte] = {
+      Hashing.farmHashFingerprint64()
+        .hashBytes(applicationKey)
+        .asBytes
+    }
+  }
+
+  def processUser(userId: String): Unit = {
+    // Map application key to SliceKey
+    val sliceKey = SliceKey(userId, HashFunc)
+
+    // Use sliceKey for routing and lookup
+    val podAddress = clerk.lookup(sliceKey)
+    // ...
+  }
+
+  def processOrder(orderId: Long): Unit = {
+    // Convert numeric IDs to bytes
+    val orderBytes = java.nio.ByteBuffer.allocate(8).putLong(orderId).array()
+    val sliceKey = SliceKey(orderBytes, HashFunc)
+    // ...
+  }
+}
+```
+
+### Composite Keys
+
+```scala
+import java.nio.ByteBuffer
+
+// Combine multiple fields into a single application key
+def makeCompositeKey(tenantId: String, userId: String): Array[Byte] = {
+  val tenantBytes = tenantId.getBytes(StandardCharsets.UTF_8)
+  val userBytes = userId.getBytes(StandardCharsets.UTF_8)
+
+  // Combine with length prefixes to avoid collisions
+  val buffer = ByteBuffer.allocate(8 + tenantBytes.length + userBytes.length)
+  buffer.putInt(tenantBytes.length)
+  buffer.put(tenantBytes)
+  buffer.putInt(userBytes.length)
+  buffer.put(userBytes)
+  buffer.array()
+}
+
+val compositeKey = makeCompositeKey("tenant-123", "user-456")
+val sliceKey = SliceKey(compositeKey, Fingerprint64)
+```
+
+## Debugging SliceKeys
+
+Dicer provides detailed debug information for troubleshooting:
+
+```scala
+// Standard toString for human readability
+println(sliceKey.toString)
+// 0x1a2b3c4d5e6f7890
+
+// Detailed debug information (internal API)
+println(sliceKey.toDetailedDebugString)
+// SliceKey {
+//   0x1a2b3c4d5e6f7890
+//   bytesClass: com.google.protobuf.ByteString$LiteralByteString
+//   bytesSize: 8
+//   bytes: [26, 43, 60, 77, 94, 111, 120, 144]
+//   bytesPrefix: 1891217062387449488
+//   bytesPrefix (hex): 1a2b3c4d5e6f7890
+//   bytesPrefix (bytes): [26, 43, 60, 77, 94, 111, 120, 144]
+// }
+```
+
+## Metrics
+
+Dicer automatically tracks SliceKey size distribution:
+
+```
+# Histogram of SliceKey sizes in bytes
+dicer_slice_key_byte_size_bucket{le="8.0"} 1532847   # Most keys are 8 bytes
+dicer_slice_key_byte_size_bucket{le="9.0"} 1532891   # A few hot key boundaries
+dicer_slice_key_byte_size_bucket{le="10.0"} 1532891  # Very rare
+dicer_slice_key_byte_size_bucket{le="+Inf"} 1532891
+dicer_slice_key_byte_size_sum 1.2262776e+07
+dicer_slice_key_byte_size_count 1532891
+```
+
+## Best Practices
+
+<CardGroup cols={2}>
+  <Card title="Use FarmHash64" icon="check">
+    Provides excellent distribution and optimal 8-byte output size.
+  </Card>
+  <Card title="Consistent Hash Function" icon="lock">
+    Use the same hash function across all clients and servers for a target.
+  </Card>
+  <Card title="Cache Hash Function" icon="layer-group">
+    Create your SliceKeyFunction once and reuse it, don't instantiate per request.
+  </Card>
+  <Card title="Validate Distribution" icon="chart-line">
+    Test your hash function's distribution with your actual application keys.
+  </Card>
+</CardGroup>
+
+## Common Pitfalls
+
+<Warning>
+  **Don't use identity functions in production**: Without hashing, naturally clustered application keys (e.g., sequential user IDs) will create hot spots and unbalanced load.
+</Warning>
+
+<Warning>
+  **Don't hash twice**: If your application keys are already uniformly distributed hashes, you may be able to use them directly (with care).
+</Warning>
+
+<Warning>
+  **Don't change hash functions**: Changing the hash function requires rebalancing all data and coordinated deployment across all clients and servers.
+</Warning>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Slices & Assignments" icon="layer-group" href="/concepts/slices-and-assignments">
+    Learn how SliceKeys are grouped into slices
+  </Card>
+  <Card title="Clerk API" icon="paper-plane" href="/api/clerk">
+    Use SliceKeys to route requests efficiently
+  </Card>
+  <Card title="Slicelet API" icon="server" href="/api/slicelet">
+    Handle SliceKey-based requests in your service
+  </Card>
+  <Card title="Performance Tuning" icon="gauge-high" href="/operations/best-practices">
+    Optimize SliceKey operations for your workload
+  </Card>
+</CardGroup>

@@ -1,0 +1,394 @@
+---
+title: Production Deployment
+description: Deploy Dicer Assigner to production using Helm
+---
+
+This guide covers deploying the Dicer Assigner service to production Kubernetes clusters using Helm.
+
+<Warning>
+  Dicer is only designed to run in **trusted environments**. The Dicer Assigner service should not be reachable from untrusted services, and the Slicelet and Clerk libraries should not run in processes that can execute untrusted code.
+</Warning>
+
+## Prerequisites
+
+Before deploying the Assigner to production, ensure you have:
+
+- **Helm v3** installed and configured
+- **A Kubernetes cluster** with appropriate resources
+- **Container registry access** to push and pull Dicer images
+- **kubectl** configured with cluster access
+
+## Installation
+
+<Steps>
+  <Step title="Configure production values">
+    Before deploying, update the critical values in `dicer/production/assigner/values.yaml`:
+
+    **1. Cluster URI**: Set your production cluster identifier in `location.kubernetesClusterUri`
+    
+    ```yaml values.yaml
+    location:
+      kubernetesClusterUri: "kubernetes-cluster:prod-env/cloud-provider/domain/region/cluster-type/01"
+    ```
+    
+    See the [Kubernetes Setup](/integration/kubernetes-setup) for details on the LOCATION format.
+
+    **2. Image Repository and Tag**: Update with your container registry details
+    
+    ```yaml values.yaml
+    image:
+      repository: your-registry/dicer-assigner
+      tag: v1.0.0
+      pullPolicy: IfNotPresent
+    ```
+
+    **3. Resource Limits**: Adjust CPU and memory based on your workload
+    
+    ```yaml values.yaml
+    resources:
+      limits:
+        cpu: "4"
+        memory: "6Gi"
+      requests:
+        cpu: "3"
+        memory: "6Gi"
+    ```
+  </Step>
+
+  <Step title="Deploy with Helm">
+    Deploy the Assigner from the repository root:
+
+    ```bash
+    helm install dicer-assigner dicer/production/assigner/ \
+      --namespace dicer-assigner \
+      --create-namespace
+    ```
+
+    This uses the production values from `values.yaml`.
+  </Step>
+
+  <Step title="Verify deployment">
+    Check that the Assigner pod is running:
+
+    ```bash
+    kubectl get pods -n dicer-assigner
+    ```
+
+    Expected output:
+    ```
+    NAME                              READY   STATUS    RESTARTS   AGE
+    dicer-assigner-xxxxxxxxxx-xxxxx   1/1     Running   0          30s
+    ```
+
+    Check the service is created:
+
+    ```bash
+    kubectl get svc -n dicer-assigner
+    ```
+  </Step>
+</Steps>
+
+## Configuration Options
+
+### Core Settings
+
+The production Helm chart provides these key configuration values:
+
+| Value | Default | Description |
+|-------|---------|-------------|
+| `replicaCount` | `1` | Number of Assigner replicas |
+| `image.repository` | `dicer-assigner` | Container image repository |
+| `image.tag` | `latest` | Image tag to deploy |
+| `service.type` | `ClusterIP` | Kubernetes service type |
+| `service.port` | `24500` | gRPC port for assignment watch API |
+| `container.infoPort` | `7777` | HTTP info/debug endpoint port |
+| `location.kubernetesClusterUri` | (required) | Cluster identifier for LOCATION |
+| `config.targetConfigDirectory` | `/app/config/target_config` | Target config directory path |
+| `config.advancedTargetConfigDirectory` | `/app/config/advanced_config` | Advanced config directory path |
+
+### Customizing Values
+
+You can override values at deployment time:
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace \
+  --set image.tag=v1.2.3 \
+  --set resources.limits.cpu=4
+```
+
+Or create a custom values file:
+
+```yaml my-values.yaml
+image:
+  tag: v1.2.3
+
+resources:
+  limits:
+    cpu: "8"
+    memory: "12Gi"
+  requests:
+    cpu: "6"
+    memory: "12Gi"
+
+location:
+  kubernetesClusterUri: "kubernetes-cluster:prod-us-west/aws/example.com/us-west-2/eks/01"
+```
+
+Then deploy with:
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace \
+  -f my-values.yaml
+```
+
+### Health Probes
+
+The chart includes TCP-based liveness and readiness probes:
+
+```yaml values.yaml
+livenessProbe:
+  tcpSocket:
+    port: 24500
+  initialDelaySeconds: 90
+  periodSeconds: 5
+  timeoutSeconds: 1
+  failureThreshold: 10
+
+readinessProbe:
+  tcpSocket:
+    port: 24500
+  initialDelaySeconds: 0
+  periodSeconds: 5
+  timeoutSeconds: 1
+  failureThreshold: 6
+```
+
+### Labels
+
+Customize pod and service labels:
+
+```yaml values.yaml
+labels:
+  app: dicer-assigner
+  component: assigner
+  environment: production
+  managed-by: helm
+```
+
+## TLS Configuration
+
+TLS is **disabled by default**. To enable mutual TLS (mTLS):
+
+<Steps>
+  <Step title="Create TLS certificates">
+    Generate or obtain production certificates:
+    - Server certificate for the Assigner
+    - Private key
+    - CA bundle for validating client certificates
+
+    See `dicer/demo/scripts/generate-certs.sh` for an example (for demo only; use proper PKI in production).
+  </Step>
+
+  <Step title="Create Kubernetes secret">
+    Store certificates in a Kubernetes secret:
+
+    ```bash
+    kubectl create secret generic dicer-assigner-tls \
+      --from-file=cert.pem=path/to/server-cert.pem \
+      --from-file=key.pem=path/to/server-key.pem \
+      --from-file=ca.pem=path/to/ca-bundle.pem \
+      -n dicer-assigner
+    ```
+  </Step>
+
+  <Step title="Create TLS values override">
+    Create a values file with TLS settings:
+
+    ```yaml values-tls.yaml
+    tls:
+      enabled: true
+      secretName: dicer-assigner-tls
+      mountPath: /etc/dicer/certs
+      certFile: cert.pem
+      keyFile: key.pem
+      caFile: ca.pem
+    ```
+  </Step>
+
+  <Step title="Deploy with TLS enabled">
+    Deploy using both base and TLS values:
+
+    ```bash
+    helm install dicer-assigner dicer/production/assigner/ \
+      --namespace dicer-assigner \
+      --create-namespace \
+      -f values-tls.yaml
+    ```
+  </Step>
+</Steps>
+
+See the [demo TLS configuration](/deployment/demo-environment#tls-mode) for a working example.
+
+## High Availability
+
+<Info>
+  The current Helm chart deploys a **single Assigner replica**. The Assigner supports high availability with multiple replicas using etcd for leader election. Instructions for HA configuration will be added in a future release.
+</Info>
+
+## Upgrading
+
+### Standard Upgrade
+
+To upgrade an existing deployment:
+
+```bash
+helm upgrade dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner
+```
+
+### Upgrade with New Values
+
+Update configuration during upgrade:
+
+```bash
+helm upgrade dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --set image.tag=v1.3.0 \
+  --set resources.limits.cpu=8
+```
+
+### Rollback
+
+If an upgrade fails, roll back to the previous release:
+
+```bash
+# View release history
+helm history dicer-assigner -n dicer-assigner
+
+# Rollback to previous version
+helm rollback dicer-assigner -n dicer-assigner
+```
+
+## Uninstalling
+
+To remove the Assigner deployment:
+
+```bash
+helm uninstall dicer-assigner --namespace dicer-assigner
+```
+
+To also delete the namespace:
+
+```bash
+kubectl delete namespace dicer-assigner
+```
+
+## Monitoring
+
+### Info Service
+
+The Assigner exposes an HTTP info/debug endpoint on port `7777`:
+
+```bash
+# Port forward to access locally
+kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+```
+
+Then open http://localhost:7777 in your browser to view:
+- Assigner state and diagnostics
+- Current assignment information
+- Registered Slicelets and their health
+
+### Logs
+
+View Assigner logs:
+
+```bash
+# Follow logs
+kubectl logs -f -n dicer-assigner -l app=dicer-assigner
+
+# View recent logs
+kubectl logs --tail=100 -n dicer-assigner -l app=dicer-assigner
+```
+
+### Debugging
+
+Exec into the Assigner pod:
+
+```bash
+kubectl exec -it -n dicer-assigner deployment/dicer-assigner -- bash
+```
+
+Inside the pod:
+- Service logs are available at `/service.log`
+- Configuration is mounted at `/app/config/`
+- TLS certificates (if enabled) are at `/etc/dicer/certs/`
+
+## Troubleshooting
+
+### Pod Not Starting
+
+**Symptoms**: Pod stuck in `Pending` or `CrashLoopBackOff`
+
+**Check image pull**:
+```bash
+kubectl describe pod -n dicer-assigner <pod-name>
+```
+
+Look for `ImagePullBackOff` errors indicating registry authentication issues.
+
+**Check resource availability**:
+```bash
+kubectl get nodes
+kubectl describe nodes
+```
+
+Ensure cluster has sufficient CPU and memory.
+
+### Connection Issues
+
+**Verify service is created**:
+```bash
+kubectl get svc -n dicer-assigner
+kubectl get endpoints -n dicer-assigner
+```
+
+**Test connectivity from another pod**:
+```bash
+kubectl run test-pod --rm -it --image=busybox -- sh
+telnet dicer-assigner.dicer-assigner.svc.cluster.local 24500
+```
+
+### TLS Errors
+
+**Verify secret exists**:
+```bash
+kubectl get secret dicer-assigner-tls -n dicer-assigner
+kubectl describe secret dicer-assigner-tls -n dicer-assigner
+```
+
+**Check certificate validity**:
+```bash
+kubectl get secret dicer-assigner-tls -n dicer-assigner \
+  -o jsonpath='{.data.cert\.pem}' | \
+  base64 -d | \
+  openssl x509 -text -noout
+```
+
+**Verify certificate dates**:
+```bash
+kubectl get secret dicer-assigner-tls -n dicer-assigner \
+  -o jsonpath='{.data.cert\.pem}' | \
+  base64 -d | \
+  openssl x509 -noout -dates
+```
+
+## Next Steps
+
+- Review the [Helm chart reference](/deployment/helm-charts) for detailed configuration options
+- See the [demo environment](/deployment/demo-environment) for a working example
+- Consult the [Core Concepts](/concepts/overview) for LOCATION and other concepts

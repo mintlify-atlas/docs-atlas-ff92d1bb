@@ -1,0 +1,560 @@
+---
+title: Helm Chart Reference
+description: Detailed reference for Dicer Helm charts and configuration
+---
+
+This page provides a comprehensive reference for the Dicer Helm charts, covering the production Assigner chart structure, templates, and all available configuration values.
+
+## Chart Overview
+
+### Production Assigner Chart
+
+Location: `dicer/production/assigner/`
+
+```yaml Chart.yaml
+apiVersion: v2
+name: dicer-assigner
+description: A Helm chart for Dicer Assigner (Production)
+type: application
+version: 0.1.0
+appVersion: "1.0"
+```
+
+### Chart Structure
+
+```
+dicer/production/assigner/
+├── Chart.yaml          # Chart metadata
+├── values.yaml         # Default production values
+└── templates/
+    ├── deployment.yaml # Kubernetes Deployment
+    ├── service.yaml    # Kubernetes Service
+    └── configmap.yaml  # Application configuration
+```
+
+## Templates
+
+### Deployment Template
+
+The deployment template creates a Kubernetes Deployment for the Assigner service.
+
+**Key features**:
+- Configurable replica count (default: 1)
+- TLS certificate volume mounting (when enabled)
+- Environment variables for pod identity and location
+- ConfigMap-based application configuration
+- TCP liveness and readiness probes
+- Resource limits and requests
+- Automatic pod restart on Helm upgrade via timestamp label
+
+**Environment variables**:
+
+| Variable | Source | Description |
+|----------|--------|-------------|
+| `POD_UID` | `metadata.uid` | Unique pod identifier |
+| `POD_IP` | `status.podIP` | Pod IP address |
+| `LOCATION` | `values.location.kubernetesClusterUri` | Cluster identifier as JSON |
+| `DB_CONF` | ConfigMap | Application configuration as JSON |
+
+**Ports**:
+
+| Port | Name | Protocol | Purpose |
+|------|------|----------|----------|
+| `24500` | `grpc` | TCP | Assignment watch gRPC API (Slicelets subscribe here) |
+| `7777` | `info` | TCP | HTTP info/debug endpoint |
+
+**Volume mounts** (TLS enabled):
+```yaml
+volumeMounts:
+- name: tls-certs
+  mountPath: /etc/dicer/certs  # Configurable via values.tls.mountPath
+  readOnly: true
+```
+
+See `dicer/production/assigner/templates/deployment.yaml` for the full template.
+
+### Service Template
+
+Creates a Kubernetes Service for the Assigner.
+
+**Default configuration**:
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: dicer-assigner
+  namespace: dicer-assigner
+spec:
+  type: ClusterIP
+  ports:
+  - port: 24500
+    targetPort: 24500
+    protocol: TCP
+    name: grpc
+  selector:
+    app: dicer-assigner
+```
+
+The service exposes the gRPC port (`24500`) for Slicelets to connect and watch for assignment updates.
+
+**Service DNS**:
+- Within namespace: `dicer-assigner`
+- Cross-namespace: `dicer-assigner.dicer-assigner.svc.cluster.local`
+
+See `dicer/production/assigner/templates/service.yaml` for the full template.
+
+### ConfigMap Template
+
+Creates a ConfigMap containing the Assigner's application configuration in JSON format.
+
+**Configuration structure**:
+```json
+{
+  "databricks.dicer.assigner.targetConfigDirectory": "/app/config/target_config",
+  "databricks.dicer.assigner.advancedTargetConfigDirectory": "/app/config/advanced_config",
+  // When TLS is enabled:
+  "databricks.rpc.cert": "/etc/dicer/certs/cert.pem",
+  "databricks.rpc.key": "/etc/dicer/certs/key.pem",
+  "databricks.rpc.truststore": "/etc/dicer/certs/ca.pem"
+}
+```
+
+The configuration is mounted into the pod via the `DB_CONF` environment variable.
+
+See `dicer/production/assigner/templates/configmap.yaml` for the full template.
+
+## Values Reference
+
+### Complete Values Schema
+
+```yaml values.yaml
+# Namespace configuration
+namespace:
+  name: dicer-assigner
+  create: true
+
+# Image configuration
+image:
+  repository: dicer-assigner       # Container image repository
+  tag: latest                      # Image tag to deploy
+  pullPolicy: IfNotPresent         # Image pull policy (Always, IfNotPresent, Never)
+
+# Replica count
+replicaCount: 1                    # Number of Assigner replicas (HA support coming soon)
+
+# Service configuration
+service:
+  type: ClusterIP                  # Service type (ClusterIP, NodePort, LoadBalancer)
+  port: 24500                      # gRPC port for assignment watch API
+  name: dicer-assigner             # Service and deployment name
+
+# Container configuration
+container:
+  infoPort: 7777                   # HTTP info/debug endpoint port
+
+# Application configuration paths
+config:
+  targetConfigDirectory: /app/config/target_config          # Target config directory
+  advancedTargetConfigDirectory: /app/config/advanced_config # Advanced config directory
+
+# Location configuration (REQUIRED)
+location:
+  kubernetesClusterUri: "kubernetes-cluster:prod-env/cloud-provider/domain/region/cluster-type/01"
+  # Format: "kubernetes-cluster:<environment>/<cloud>/<domain>/<region>/<type>/<id>"
+  # See User Guide for details on LOCATION format
+
+# Resource limits and requests
+resources:
+  limits:
+    cpu: "4"                       # Maximum CPU cores
+    memory: "6Gi"                  # Maximum memory
+  requests:
+    cpu: "3"                       # Requested CPU cores
+    memory: "6Gi"                  # Requested memory
+
+# Liveness probe configuration
+livenessProbe:
+  tcpSocket:
+    port: 24500                    # Check gRPC port
+  initialDelaySeconds: 90          # Delay before first probe
+  periodSeconds: 5                 # How often to probe
+  timeoutSeconds: 1                # Probe timeout
+  failureThreshold: 10             # Failures before restart
+
+# Readiness probe configuration
+readinessProbe:
+  tcpSocket:
+    port: 24500                    # Check gRPC port
+  initialDelaySeconds: 0           # Delay before first probe
+  periodSeconds: 5                 # How often to probe
+  timeoutSeconds: 1                # Probe timeout
+  failureThreshold: 6              # Failures before marking unready
+
+# Labels applied to all resources
+labels:
+  app: dicer-assigner
+  component: assigner
+  environment: production
+  managed-by: helm
+
+# TLS configuration (disabled by default)
+tls:
+  enabled: false                   # Enable mutual TLS
+  secretName: ""                   # Kubernetes secret containing certificates
+  mountPath: ""                    # Mount path for certificates (e.g., /etc/dicer/certs)
+  certFile: ""                     # Certificate filename (e.g., cert.pem)
+  keyFile: ""                      # Private key filename (e.g., key.pem)
+  caFile: ""                       # CA bundle filename (e.g., ca.pem)
+```
+
+### Required Values
+
+These values **must** be configured for production:
+
+| Value | Description | Example |
+|-------|-------------|----------|
+| `location.kubernetesClusterUri` | Cluster identifier | `"kubernetes-cluster:prod-us-west/aws/example.com/us-west-2/eks/01"` |
+| `image.repository` | Container registry | `"gcr.io/myproject/dicer-assigner"` |
+| `image.tag` | Specific version | `"v1.0.0"` |
+
+### Optional Values
+
+#### Image Pull Policy
+
+```yaml
+image:
+  pullPolicy: Always  # Always pull the image
+  # OR
+  pullPolicy: IfNotPresent  # Pull if not cached (default)
+  # OR
+  pullPolicy: Never  # Never pull (for local images)
+```
+
+#### Service Type
+
+```yaml
+service:
+  type: ClusterIP      # Internal only (default)
+  # OR
+  type: NodePort       # Expose on node ports
+  # OR
+  type: LoadBalancer   # Expose via cloud load balancer
+```
+
+#### Custom Resource Limits
+
+```yaml
+resources:
+  limits:
+    cpu: "8"
+    memory: "12Gi"
+  requests:
+    cpu: "6"
+    memory: "12Gi"
+```
+
+#### Custom Labels
+
+```yaml
+labels:
+  app: dicer-assigner
+  component: assigner
+  environment: staging
+  team: platform
+  cost-center: engineering
+```
+
+## TLS Configuration
+
+When `tls.enabled` is set to `true`, the chart:
+
+1. **Mounts certificates** from a Kubernetes secret into the pod
+2. **Injects TLS paths** into the ConfigMap's `config.json`
+3. **Enables mTLS** for all gRPC communication
+
+### TLS Values Example
+
+```yaml values-tls.yaml
+tls:
+  enabled: true
+  secretName: dicer-assigner-tls
+  mountPath: /etc/dicer/certs
+  certFile: cert.pem
+  keyFile: key.pem
+  caFile: ca.pem
+```
+
+### TLS Secret Format
+
+The Kubernetes secret must contain:
+
+```bash
+kubectl create secret generic dicer-assigner-tls \
+  --from-file=cert.pem=path/to/cert.pem \
+  --from-file=key.pem=path/to/key.pem \
+  --from-file=ca.pem=path/to/ca.pem \
+  -n dicer-assigner
+```
+
+**Secret structure**:
+```yaml
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dicer-assigner-tls
+  namespace: dicer-assigner
+type: Opaque
+data:
+  cert.pem: <base64-encoded-certificate>
+  key.pem: <base64-encoded-private-key>
+  ca.pem: <base64-encoded-ca-bundle>
+```
+
+### TLS Configuration Injection
+
+When TLS is enabled, the ConfigMap includes:
+
+```json
+{
+  "databricks.rpc.cert": "/etc/dicer/certs/cert.pem",
+  "databricks.rpc.key": "/etc/dicer/certs/key.pem",
+  "databricks.rpc.truststore": "/etc/dicer/certs/ca.pem"
+}
+```
+
+These paths point to the mounted certificates in the pod.
+
+## Usage Examples
+
+### Basic Installation
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace
+```
+
+### Custom Values File
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace \
+  -f my-values.yaml
+```
+
+### Inline Value Overrides
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace \
+  --set image.tag=v1.2.3 \
+  --set replicaCount=2 \
+  --set resources.limits.cpu=8
+```
+
+### Multiple Values Files
+
+Values from later files override earlier ones:
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace \
+  -f base-values.yaml \
+  -f prod-overrides.yaml \
+  -f tls-config.yaml
+```
+
+### Upgrading with New Values
+
+```bash
+helm upgrade dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --set image.tag=v1.3.0
+```
+
+### Dry Run (Preview Changes)
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --dry-run \
+  --debug
+```
+
+## Demo Chart Overrides
+
+The demo environment provides example override files in `dicer/demo/deploy/helm/dicer-assigner/`:
+
+### Base Demo Values
+
+```yaml dicer/demo/deploy/helm/dicer-assigner/values.yaml
+image:
+  tag: demo
+  pullPolicy: Never  # Use locally loaded image
+
+replicaCount: 1
+
+location:
+  kubernetesClusterUri: "kubernetes-cluster:test-env1/cloud-provider1/domain1/region1/cluster-type1/01"
+
+labels:
+  app: dicer-assigner
+  component: assigner
+  environment: demo
+  managed-by: helm
+```
+
+### Demo TLS Values
+
+```yaml dicer/demo/deploy/helm/dicer-assigner/values-ssl.yaml
+tls:
+  enabled: true
+  secretName: dicer-assigner-tls
+  mountPath: /etc/dicer/certs
+  certFile: cert.pem
+  keyFile: key.pem
+  caFile: ca.pem
+```
+
+### Demo Deployment Command
+
+```bash
+helm install dicer-assigner dicer/production/assigner/ \
+  --namespace dicer-assigner \
+  --create-namespace \
+  -f dicer/demo/deploy/helm/dicer-assigner/values.yaml \
+  -f dicer/demo/deploy/helm/dicer-assigner/values-ssl.yaml  # Optional for TLS
+```
+
+## Helm Operations
+
+### List Releases
+
+```bash
+helm list -n dicer-assigner
+```
+
+### Get Release Values
+
+```bash
+# Show all values
+helm get values dicer-assigner -n dicer-assigner
+
+# Show all values including defaults
+helm get values dicer-assigner -n dicer-assigner --all
+```
+
+### Get Release Manifest
+
+```bash
+helm get manifest dicer-assigner -n dicer-assigner
+```
+
+### Release History
+
+```bash
+helm history dicer-assigner -n dicer-assigner
+```
+
+### Rollback
+
+```bash
+# Rollback to previous version
+helm rollback dicer-assigner -n dicer-assigner
+
+# Rollback to specific revision
+helm rollback dicer-assigner 3 -n dicer-assigner
+```
+
+### Uninstall
+
+```bash
+helm uninstall dicer-assigner -n dicer-assigner
+```
+
+## Troubleshooting
+
+### Template Rendering Issues
+
+**View rendered templates**:
+```bash
+helm template dicer-assigner dicer/production/assigner/ \
+  -f my-values.yaml \
+  --debug
+```
+
+**Check for syntax errors**:
+```bash
+helm lint dicer/production/assigner/
+```
+
+### Values Not Applied
+
+**Verify current values**:
+```bash
+helm get values dicer-assigner -n dicer-assigner
+```
+
+**Common causes**:
+- Wrong namespace specified
+- Values file not passed with `-f` flag
+- Later values overriding earlier ones
+- Typo in value key path
+
+### Release Not Found
+
+```bash
+# List all releases in namespace
+helm list -n dicer-assigner
+
+# List all releases in all namespaces
+helm list --all-namespaces
+```
+
+### Chart Not Found
+
+**Check chart path**:
+```bash
+# Verify chart directory exists
+ls -la dicer/production/assigner/
+
+# Verify Chart.yaml exists
+cat dicer/production/assigner/Chart.yaml
+```
+
+## Best Practices
+
+### Version Control
+
+- Store custom values files in version control
+- Tag image versions explicitly (avoid `latest` in production)
+- Document any values overrides in your deployment docs
+
+### Security
+
+- Use TLS in production environments
+- Store secrets in Kubernetes secrets, not values files
+- Use RBAC to restrict access to the namespace
+- Regularly rotate TLS certificates
+
+### Resource Management
+
+- Always set resource limits and requests
+- Monitor actual resource usage and adjust accordingly
+- Test resource limits in staging before production
+
+### Upgrades
+
+- Test upgrades in staging first
+- Review release history before upgrading
+- Have a rollback plan ready
+- Use `--dry-run` to preview changes
+
+## Next Steps
+
+- Try the [demo environment](/deployment/demo-environment) to see the chart in action
+- Review [production deployment guide](/deployment/production-setup) for setup steps
+- Consult the [Integration Guide](/integration/configuration) for configuration concepts

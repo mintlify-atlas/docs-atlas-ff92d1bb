@@ -1,0 +1,127 @@
+---
+title: Target
+description: Identifier for a Dicer-sharded service
+---
+
+## Overview
+
+`Target` is a sealed trait that represents an identifier for a Dicer-sharded service. It encapsulates the name and optional location information (such as Kubernetes cluster or app instance ID) needed to uniquely identify a service in the Dicer ecosystem.
+
+## Trait Definition
+
+```scala
+sealed trait Target {
+  def name: String
+  private[dicer] def toParseableDescription: String
+}
+```
+
+### Properties
+
+<ParamField path="name" type="String">
+  The name of the Dicer-sharded service. Must conform to RFC 1123 label name requirements:
+  - Contains at most 63 characters
+  - Contains only lowercase alphanumeric characters or '-'
+  - Starts with an alphanumeric character
+  - Ends with an alphanumeric character
+</ParamField>
+
+## Factory Methods
+
+### Target.apply
+
+Creates a new `Target` with the given name for the current Kubernetes cluster.
+
+```scala
+def apply(name: String): Target
+```
+
+<ParamField path="name" type="String" required>
+  The name of the Dicer-sharded service as defined in Dicer config (dicer/external/config). Examples include "softstore-storelet" for the Softstore cache. Since these names are used to identify Kubernetes resources, they must meet RFC 1123 label name requirements.
+</ParamField>
+
+**Example:**
+
+```scala
+import com.databricks.dicer.external.Target
+
+val target = Target("demo-cache-app")
+println(target.name) // prints: demo-cache-app
+```
+
+### Target.createKubernetesTarget
+
+Creates a new `Target` with the given cluster and name (internal use).
+
+```scala
+private[dicer] def createKubernetesTarget(cluster: URI, name: String): Target
+```
+
+<ParamField path="cluster" type="URI" required>
+  The URI of the Kubernetes cluster where the Dicer-sharded service is running. Example: "kubernetes-cluster:test-env/cloud1/public/region8/clustertype2/01".
+</ParamField>
+
+<ParamField path="name" type="String" required>
+  The name of the Dicer-sharded service. See `Target.apply` for requirements.
+</ParamField>
+
+<Note>
+  This method is marked `private[dicer]` and is primarily used when multiple instances of a sharded service are running in different clusters but connecting to the same Dicer backend.
+</Note>
+
+### Target.createAppTarget
+
+Creates a new `Target` for a service uniquely identified by an App Identifier (internal use).
+
+```scala
+private[dicer] def createAppTarget(name: String, instanceId: String): Target
+```
+
+<ParamField path="name" type="String" required>
+  The app name of the Dicer-sharded service. Must meet stricter requirements than RFC 1123:
+  - Contains at most 42 characters
+  - Contains only lowercase alphanumeric characters or '-'
+  - Starts with [a-z]
+  - Ends with an alphanumeric character
+  - No two '-' characters may follow one another
+</ParamField>
+
+<ParamField path="instanceId" type="String" required>
+  The app instance ID. Must meet the same strict requirements as the name field, but allows up to 63 characters.
+</ParamField>
+
+## Implementation Details
+
+`Target` has two concrete implementations:
+
+1. **KubernetesTarget**: For services running in Kubernetes clusters
+2. **AppTarget**: For services identified by App Identifiers
+
+Both implementations provide:
+- Proper `equals()` and `hashCode()` implementations for use in collections
+- String representations via `toString()`
+- Internal parseable descriptions for assignment storage and debugging
+
+## Usage in Demo
+
+```scala
+import com.databricks.dicer.external.Target
+
+// In the demo server
+val target = Target(DemoCommon.TARGET_NAME) // "demo-cache-app"
+val slicelet = Slicelet(conf, target)
+
+// In the demo client
+val target = Target(DemoCommon.TARGET_NAME)
+val clerk = Clerk.create(conf, target, sliceletHostName, stubFactory)
+```
+
+## Validation
+
+The companion object provides validation methods:
+
+```scala
+private[dicer] def validateName(name: String): Unit
+```
+
+This validates that the target name conforms with RFC 1123 requirements and throws `IllegalArgumentException` if validation fails.

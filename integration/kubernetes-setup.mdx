@@ -1,0 +1,512 @@
+---
+title: "Kubernetes Setup"
+description: "Configure Kubernetes environment variables and deployments for Dicer"
+---
+
+## Overview
+
+Dicer requires specific Kubernetes configurations to identify pods and route traffic correctly. This guide covers the environment variables, deployment settings, and networking requirements.
+
+## Required Environment Variables
+
+### Server Pods (Slicelets)
+
+Slicelet-enabled servers require three environment variables:
+
+<ParamField path="POD_IP" type="string" required>
+  The pod's IP address. Used by Dicer to route client requests to this pod.
+  
+  ```yaml
+  - name: POD_IP
+    valueFrom:
+      fieldRef:
+        fieldPath: status.podIP
+  ```
+</ParamField>
+
+<ParamField path="POD_UID" type="string" required>
+  The pod's unique identifier. Used by Dicer to distinguish between pods.
+  
+  ```yaml
+  - name: POD_UID
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.uid
+  ```
+</ParamField>
+
+<ParamField path="LOCATION" type="JSON string" required>
+  The Kubernetes cluster location. Used by Dicer for multi-cluster deployments and configuration overrides.
+  
+  ```yaml
+  - name: LOCATION
+    value: '{"kubernetes_cluster_uri": "kubernetes-cluster:prod/aws/us-west-2/eks/cluster-1"}'
+  ```
+  
+  <Note>
+    The cluster URI format is: `kubernetes-cluster:<env>/<cloud>/<region>/<cluster-type>/<cluster-id>`
+  </Note>
+</ParamField>
+
+### Client Pods (Clerks)
+
+Clerk-enabled clients require one environment variable:
+
+<ParamField path="SLICELET_HOST" type="string" required>
+  The DNS name of the server service. Used by Clerk to discover server pods.
+  
+  ```yaml
+  - name: SLICELET_HOST
+    value: "demo-server.demo-server.svc.cluster.local"
+  ```
+  
+  <Tip>
+    Use the fully-qualified service name (`<service>.<namespace>.svc.cluster.local`) for cross-namespace communication.
+  </Tip>
+</ParamField>
+
+## Server Deployment Configuration
+
+Complete deployment example for a Dicer-enabled server:
+
+```yaml demo-server-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-server
+  namespace: demo-server
+  labels:
+    app: demo-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: demo-server
+  template:
+    metadata:
+      labels:
+        app: demo-server
+    spec:
+      # Allow time for graceful shutdown
+      terminationGracePeriodSeconds: 60
+      
+      containers:
+      - name: demo-server
+        image: demo-server:latest
+        imagePullPolicy: IfNotPresent
+        
+        ports:
+        - name: grpc
+          containerPort: 8080
+          protocol: TCP
+        - name: slicelet
+          containerPort: 24510
+          protocol: TCP
+        
+        env:
+        # Required Dicer environment variables
+        - name: POD_IP
+          valueFrom:
+            fieldRef:
+              fieldPath: status.podIP
+        - name: POD_UID
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.uid
+        - name: NAMESPACE
+          valueFrom:
+            fieldRef:
+              fieldPath: metadata.namespace
+        - name: LOCATION
+          value: '{"kubernetes_cluster_uri": "kubernetes-cluster:prod/aws/us-west-2/eks/cluster-1"}'
+        
+        # Application configuration
+        - name: DB_CONF
+          valueFrom:
+            configMapKeyRef:
+              name: demo-server-config
+              key: config.json
+        
+        # Health checks
+        livenessProbe:
+          tcpSocket:
+            port: 8080
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        
+        readinessProbe:
+          tcpSocket:
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 5
+```
+
+### Key Configuration Points
+
+<AccordionGroup>
+  <Accordion title="terminationGracePeriodSeconds: 60">
+    Allows 60 seconds for graceful shutdown:
+    1. Pod receives SIGTERM
+    2. Server waits 30 seconds for Dicer to reassign keys
+    3. Server stops accepting new requests
+    4. Server waits 15 seconds for in-flight requests
+    5. Pod terminates
+    
+    Adjust based on your reassignment latency and request duration.
+  </Accordion>
+  
+  <Accordion title="Slicelet Port (24510)">
+    The Slicelet listens on port 24510 by default for:
+    - Receiving assignments from Dicer Assigner
+    - Accepting connections from Clerks
+    
+    This port must be accessible from:
+    - Dicer Assigner pods
+    - Client pods (Clerks)
+  </Accordion>
+  
+  <Accordion title="NAMESPACE variable">
+    Optional but recommended for debugging and metrics. Helps identify which namespace a pod belongs to in multi-tenant clusters.
+  </Accordion>
+</AccordionGroup>
+
+## Service Configuration
+
+Create a ClusterIP service for your server:
+
+```yaml demo-server-service.yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: demo-server
+  namespace: demo-server
+  labels:
+    app: demo-server
+spec:
+  type: ClusterIP
+  selector:
+    app: demo-server
+  ports:
+  # gRPC endpoint for client requests
+  - name: grpc
+    port: 8080
+    targetPort: 8080
+    protocol: TCP
+  
+  # Slicelet endpoint (for Dicer communication)
+  - name: slicelet
+    port: 24510
+    targetPort: 24510
+    protocol: TCP
+```
+
+<Warning>
+  Do not use a LoadBalancer service type. Dicer routes directly to pod IPs, bypassing Kubernetes service load balancing.
+</Warning>
+
+## Client Deployment Configuration
+
+Complete deployment example for a Dicer-enabled client:
+
+```yaml demo-client-deployment.yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: demo-client
+  namespace: demo-client
+  labels:
+    app: demo-client
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: demo-client
+  template:
+    metadata:
+      labels:
+        app: demo-client
+    spec:
+      containers:
+      - name: demo-client
+        image: demo-client:latest
+        imagePullPolicy: IfNotPresent
+        
+        env:
+        # Required: hostname of server service
+        - name: SLICELET_HOST
+          value: "demo-server.demo-server.svc.cluster.local"
+        
+        # Required for multi-cluster setups
+        - name: LOCATION
+          value: '{"kubernetes_cluster_uri": "kubernetes-cluster:prod/aws/us-west-2/eks/cluster-1"}'
+        
+        # Application configuration
+        - name: DB_CONF
+          valueFrom:
+            configMapKeyRef:
+              name: demo-client-config
+              key: config.json
+```
+
+## ConfigMap Configuration
+
+Store Dicer connection settings in ConfigMaps:
+
+```yaml demo-server-configmap.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: demo-server-config
+  namespace: demo-server
+data:
+  config.json: |
+    {
+      "databricks.dicer.assigner.host": "dicer-assigner.dicer-assigner.svc.cluster.local"
+    }
+```
+
+<ParamField path="databricks.dicer.assigner.host" type="string" required>
+  DNS name of the Dicer Assigner service. Slicelets connect to this service to receive assignments.
+</ParamField>
+
+## Network Requirements
+
+### Required Connectivity
+
+<Steps>
+  <Step title="Slicelet → Assigner">
+    Server pods must reach the Dicer Assigner on port 24500 (default)
+    
+    ```bash
+    # Test from server pod
+    nc -zv dicer-assigner.dicer-assigner.svc.cluster.local 24500
+    ```
+  </Step>
+  
+  <Step title="Clerk → Slicelet">
+    Client pods must reach server pods on port 24510 (default)
+    
+    ```bash
+    # Test from client pod
+    nc -zv demo-server.demo-server.svc.cluster.local 24510
+    ```
+  </Step>
+  
+  <Step title="Client → Server (application traffic)">
+    Client pods must reach server pods on your application port (e.g., 8080)
+    
+    ```bash
+    # Test from client pod
+    nc -zv <pod-ip> 8080
+    ```
+  </Step>
+</Steps>
+
+### Network Policies
+
+If using Kubernetes Network Policies, ensure traffic is allowed:
+
+```yaml network-policy.yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: demo-server-policy
+  namespace: demo-server
+spec:
+  podSelector:
+    matchLabels:
+      app: demo-server
+  policyTypes:
+  - Ingress
+  ingress:
+  # Allow client traffic on gRPC port
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: demo-client
+    ports:
+    - protocol: TCP
+      port: 8080
+  
+  # Allow Dicer Assigner traffic on Slicelet port
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: dicer-assigner
+    ports:
+    - protocol: TCP
+      port: 24510
+  
+  # Allow Clerk traffic on Slicelet port
+  - from:
+    - namespaceSelector:
+        matchLabels:
+          name: demo-client
+    ports:
+    - protocol: TCP
+      port: 24510
+```
+
+## Multi-Cluster Considerations
+
+### Cluster URI Format
+
+The `LOCATION` environment variable identifies your cluster:
+
+```
+kubernetes-cluster:<environment>/<cloud>/<region>/<cluster-type>/<cluster-id>
+```
+
+Examples:
+```
+kubernetes-cluster:prod/aws/us-west-2/eks/cluster-1
+kubernetes-cluster:staging/gcp/us-central1/gke/cluster-2
+kubernetes-cluster:dev/azure/eastus/aks/cluster-3
+```
+
+<Note>
+  The cluster URI is used to:
+  - Match configuration overrides in your target configuration
+  - Enable multi-region deployments
+  - Provide cluster context in metrics and logs
+</Note>
+
+### Configuration Overrides
+
+Use different load hints per cluster:
+
+```protobuf target.textproto
+default_config {
+  primary_rate_metric_config {
+    max_load_hint: 50000
+  }
+}
+
+overrides {
+  override_scopes {
+    kubernetes_cluster_uri: "kubernetes-cluster:prod/aws/us-west-2/eks/cluster-1"
+  }
+  override_config {
+    primary_rate_metric_config {
+      max_load_hint: 100000  # Higher capacity in us-west-2
+    }
+  }
+}
+```
+
+## TLS Configuration
+
+For production deployments with mTLS:
+
+```yaml
+volumes:
+- name: tls-certs
+  secret:
+    secretName: demo-server-tls
+
+containers:
+- name: demo-server
+  volumeMounts:
+  - name: tls-certs
+    mountPath: /etc/tls
+    readOnly: true
+  
+  env:
+  - name: DB_CONF
+    value: |
+      {
+        "databricks.dicer.assigner.host": "dicer-assigner.dicer-assigner.svc.cluster.local",
+        "databricks.rpc.cert": "/etc/tls/tls.crt",
+        "databricks.rpc.key": "/etc/tls/tls.key",
+        "databricks.rpc.truststore": "/etc/tls/ca.crt"
+      }
+```
+
+## Verification
+
+After deployment, verify the configuration:
+
+<Steps>
+  <Step title="Check environment variables">
+    ```bash
+    kubectl exec -n demo-server deployment/demo-server -- env | grep -E "POD_IP|POD_UID|LOCATION"
+    ```
+  </Step>
+  
+  <Step title="Check Slicelet connectivity">
+    ```bash
+    # From client pod
+    kubectl exec -n demo-client deployment/demo-client -- \
+      nc -zv demo-server.demo-server.svc.cluster.local 24510
+    ```
+  </Step>
+  
+  <Step title="Check server logs">
+    ```bash
+    kubectl logs -n demo-server deployment/demo-server | grep -i slicelet
+    ```
+    
+    Look for:
+    ```
+    Slicelet started for target demo-cache-app
+    Assignment updated - Added: [...], Removed: []
+    ```
+  </Step>
+  
+  <Step title="Check client logs">
+    ```bash
+    kubectl logs -n demo-client deployment/demo-client | grep -i clerk
+    ```
+    
+    Look for:
+    ```
+    Clerk is ready, starting request loop
+    Request #1: Op=GET, Key=42, Value=Some(value)
+    ```
+  </Step>
+</Steps>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="Slicelet fails to start">
+    **Symptoms:** Server logs show connection errors to Dicer Assigner
+    
+    **Checks:**
+    - Verify `databricks.dicer.assigner.host` in ConfigMap
+    - Check network connectivity to Assigner
+    - Ensure `POD_IP`, `POD_UID`, and `LOCATION` are set
+    - Check Assigner logs for rejected connections
+  </Accordion>
+  
+  <Accordion title="Clerk cannot find servers">
+    **Symptoms:** Client logs show "No server assigned to key"
+    
+    **Checks:**
+    - Verify `SLICELET_HOST` environment variable
+    - Confirm server pods are running and ready
+    - Check Clerk can resolve service DNS name
+    - Verify network connectivity to Slicelet port (24510)
+  </Accordion>
+  
+  <Accordion title="Pods not receiving assignments">
+    **Symptoms:** Server logs show "Assignment updated" but no keys assigned
+    
+    **Checks:**
+    - Verify target configuration exists in `dicer/external/config/`
+    - Check cluster URI matches configuration environment
+    - Confirm target name matches in code and configuration
+    - Check Assigner logs for configuration errors
+  </Accordion>
+</AccordionGroup>
+
+## Next Steps
+
+<CardGroup cols={2}>
+  <Card title="Test Integration" icon="flask" href="/integration/testing">
+    Test your Kubernetes deployment
+  </Card>
+  <Card title="Server Integration" icon="server" href="/integration/server-integration">
+    Review server integration details
+  </Card>
+</CardGroup>

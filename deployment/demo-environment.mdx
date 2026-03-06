@@ -1,0 +1,483 @@
+---
+title: Demo Environment
+description: Set up and explore Dicer with the interactive demo
+---
+
+The Dicer demo showcases an end-to-end distributed in-memory cache service, demonstrating how Dicer shards keys across multiple server instances with automatic load balancing and failover.
+
+## Demo Architecture
+
+The demo deploys three components in separate Kubernetes namespaces:
+
+**Demo Client (Clerk)**:
+- Continuously sends random requests (60% GET, 30% PUT, 10% DELETE) for 10,000 keys
+- Watches assignments from Slicelet to discover which server owns each key
+- Load pattern shifts every 60 seconds to simulate changing access patterns
+- Logs latency and response information
+
+**Demo Server (Slicelet)**:
+- Exposes gRPC endpoints for Get, Put, and Delete operations
+- Uses an in-memory cache with 5,000 entry maximum
+- Registers with Dicer Assigner and receives key assignments
+- Runs 2 replicas by default to demonstrate sharding and load balancing
+
+**Dicer Assigner**:
+- Monitors Slicelet health via heartbeats
+- Generates slice assignments (which keys go to which server)
+- Streams assignment updates to Slicelets and Clients
+
+<Note>
+  The demo setup is **for demonstration purposes only**. Review carefully before adapting for production use.
+</Note>
+
+## Prerequisites
+
+The demo requires the following tools:
+
+1. **KIND (Kubernetes IN Docker)** - Local Kubernetes cluster
+2. **Helm 3.x** - Kubernetes package manager
+3. **Bazelisk** - Bazel version management
+4. **Docker** - Container runtime
+
+For Linux amd64, installation steps are available in `dicer/demo/scripts/install_amd64.sh`.
+
+## Quick Start
+
+<Steps>
+  <Step title="Run setup script">
+    From the repository root, run the complete setup:
+
+    ```bash
+    dicer/demo/scripts/setup.sh
+    ```
+
+    This script performs:
+    - Creates a KIND cluster named `dicer-demo`
+    - Builds Dicer Assigner, demo server, and client binaries with Bazel
+    - Builds and loads Docker images into KIND
+    - Deploys all services with Helm
+  </Step>
+
+  <Step title="Verify deployment">
+    Check that all pods are running:
+
+    ```bash
+    # Check Assigner
+    kubectl get pods -n dicer-assigner
+
+    # Check Demo Server (should see 2 replicas)
+    kubectl get pods -n demo-server
+
+    # Check Demo Client
+    kubectl get pods -n demo-client
+    ```
+
+    Expected output:
+    ```
+    NAME                              READY   STATUS    RESTARTS   AGE
+    dicer-assigner-xxxxxxxxxx-xxxxx   1/1     Running   0          60s
+    
+    NAME                           READY   STATUS    RESTARTS   AGE
+    demo-server-xxxxxxxxxx-xxxxx   1/1     Running   0          30s
+    demo-server-xxxxxxxxxx-xxxxx   1/1     Running   0          30s
+    
+    NAME                           READY   STATUS    RESTARTS   AGE
+    demo-client-xxxxxxxxxx-xxxxx   1/1     Running   0          20s
+    ```
+
+    <Info>
+      It may take 30-60 seconds for all pods to reach `Running` state.
+    </Info>
+  </Step>
+
+  <Step title="View client activity">
+    Watch the demo client making requests:
+
+    ```bash
+    kubectl logs -n demo-client -l app=demo-client --tail=20 -f
+    ```
+
+    You should see GET, PUT, and DELETE requests being logged with latency information.
+  </Step>
+</Steps>
+
+## TLS Mode
+
+By default, the demo runs with **plaintext communication**. You can optionally enable SSL/TLS with mutual authentication (mTLS):
+
+```bash
+dicer/demo/scripts/setup.sh --ssl
+```
+
+When TLS is enabled, the setup script:
+1. Generates self-signed certificates (CA, server certs, client cert)
+2. Creates Kubernetes secrets containing certificates in each namespace
+3. Deploys all services with TLS configuration enabled
+
+**TLS secret structure**:
+- `dicer-assigner-tls` in `dicer-assigner` namespace
+- `demo-server-tls` in `demo-server` namespace
+- `demo-client-tls` in `demo-client` namespace
+
+Each secret contains:
+- `cert.pem` - X.509 certificate
+- `key.pem` - Private key
+- `ca.pem` - CA bundle for peer validation
+
+## Demo Scenarios
+
+Explore various failure and scaling scenarios to see how Dicer handles them.
+
+### Info Service
+
+All components expose an HTTP info/debug service on port 7777. Use port forwarding to access:
+
+```bash
+kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+```
+
+Then open http://localhost:7777 in your browser to:
+- View Dicer library state
+- Inspect current assignment (expand to see full details)
+- See registered server IP addresses
+
+### Scenario 0: Shifting Load
+
+The demo client automatically shifts its load pattern every 60 seconds. When the load becomes significantly imbalanced, Dicer automatically reassigns key ranges to rebalance across servers.
+
+**Watch load balancing in action**:
+
+```bash
+# Watch server logs for added/removed slices
+kubectl logs --tail=50 -f -n demo-server -l app=demo-server
+```
+
+You'll see log messages indicating when servers add or remove slice ranges (typically once per minute).
+
+### Scenario 1: Unclean Shutdown
+
+Simulate a server crash by force-killing a pod. Dicer's health timeout is 30 seconds, after which it removes the dead server and reassigns keys to remaining servers.
+
+<Steps>
+  <Step title="Kill a random server pod">
+    ```bash
+    kubectl delete --force $(kubectl get pods -n demo-server -l app=demo-server -o name | shuf -n 1) -n demo-server
+    ```
+  </Step>
+
+  <Step title="Observe reassignment">
+    Port forward to the Assigner info service:
+    
+    ```bash
+    kubectl port-forward -n dicer-assigner deployment/dicer-assigner 7777:7777
+    ```
+    
+    Open http://localhost:7777 and watch the pod get removed from the assignment.
+  </Step>
+
+  <Step title="Watch recovery">
+    Kubernetes will restart the pod automatically. Watch it rejoin:
+    
+    ```bash
+    kubectl get pods -n demo-server -w
+    ```
+  </Step>
+</Steps>
+
+### Scenario 2: Capacity Changes
+
+Scale the number of server pods and observe Dicer dynamically adjust assignments.
+
+<Steps>
+  <Step title="Update replica count">
+    Edit `dicer/demo/deploy/helm/demo-server/values.yaml`:
+
+    ```yaml values.yaml
+    replicaCount: 4  # Change from 2 to 4
+    ```
+  </Step>
+
+  <Step title="Apply changes">
+    Re-run the setup script:
+
+    ```bash
+    dicer/demo/scripts/setup.sh
+    ```
+
+    The script uses `helm upgrade --install`, so it will upgrade the existing release with the new replica count.
+  </Step>
+
+  <Step title="Watch reassignment">
+    Monitor logs to see keys being reassigned as servers are added:
+
+    ```bash
+    kubectl logs -n demo-server -l app=demo-server -f
+    ```
+  </Step>
+</Steps>
+
+**Scale down**:
+Change `replicaCount` back to 2 and re-run setup to see keys consolidated onto fewer servers.
+
+### Scenario 3: Rolling Restart
+
+Demonstrate zero-downtime deployments. The demo servers implement graceful shutdown, allowing Dicer to proactively reassign keys before pods terminate.
+
+<Steps>
+  <Step title="Trigger rolling restart">
+    ```bash
+    kubectl rollout restart deployment/demo-server -n demo-server
+    ```
+  </Step>
+
+  <Step title="Verify zero downtime">
+    Watch client logs - you should see no request errors during the restart:
+
+    ```bash
+    kubectl logs --tail=50 -f -n demo-client deployment/demo-client
+    ```
+  </Step>
+
+  <Step title="Monitor rollout">
+    Watch the rollout progress:
+
+    ```bash
+    kubectl rollout status deployment/demo-server -n demo-server
+    ```
+  </Step>
+</Steps>
+
+During the restart:
+- Dicer detects pods entering terminating state
+- Keys are proactively reassigned to remaining servers
+- In-flight requests complete gracefully (60s termination grace period)
+- Clients continue serving requests without errors
+
+## Upgrading the Demo
+
+To upgrade an existing deployment with configuration changes:
+
+<Steps>
+  <Step title="Modify configuration">
+    Edit the relevant Helm values files:
+    - `dicer/demo/deploy/helm/dicer-assigner/values.yaml` - Assigner config
+    - `dicer/demo/deploy/helm/demo-server/values.yaml` - Server config (replicas, resources)
+    - `dicer/demo/deploy/helm/demo-client/values.yaml` - Client config
+  </Step>
+
+  <Step title="Re-run setup">
+    ```bash
+    dicer/demo/scripts/setup.sh
+    ```
+
+    Or with TLS:
+    ```bash
+    dicer/demo/scripts/setup.sh --ssl
+    ```
+  </Step>
+</Steps>
+
+The setup script uses `helm upgrade --install`, which upgrades existing releases or installs if not present.
+
+## Troubleshooting
+
+### Pods Not Starting
+
+**Check pod status**:
+```bash
+kubectl describe pod -n demo-server <pod-name>
+```
+
+Common issues:
+- **ImagePullBackOff**: Image not loaded into KIND. Re-run setup script.
+- **CrashLoopBackOff**: Check logs with `kubectl logs -n demo-server <pod-name>`
+- **Pending**: Insufficient resources. Check `kubectl describe nodes`
+
+### Connection Errors
+
+**Verify services and endpoints**:
+```bash
+# Check services exist
+kubectl get svc -n dicer-assigner
+kubectl get svc -n demo-server
+
+# Check endpoints are populated
+kubectl get endpoints -n dicer-assigner dicer-assigner
+kubectl get endpoints -n demo-server demo-server
+```
+
+**Service DNS names**:
+- Assigner: `dicer-assigner.dicer-assigner.svc.cluster.local:24500`
+- Demo Server: `demo-server.demo-server.svc.cluster.local:8080` (gRPC)
+- Demo Server: `demo-server.demo-server.svc.cluster.local:24510` (Slicelet)
+
+### TLS Errors (SSL Mode)
+
+**Verify secrets exist**:
+```bash
+kubectl get secrets -n dicer-assigner dicer-assigner-tls
+kubectl get secrets -n demo-server demo-server-tls
+kubectl get secrets -n demo-client demo-client-tls
+```
+
+**Inspect certificate**:
+```bash
+kubectl get secret -n demo-server demo-server-tls \
+  -o jsonpath='{.data.cert\.pem}' | \
+  base64 -d | \
+  openssl x509 -text -noout
+```
+
+**Check certificate expiration**:
+```bash
+kubectl get secret -n demo-server demo-server-tls \
+  -o jsonpath='{.data.cert\.pem}' | \
+  base64 -d | \
+  openssl x509 -noout -dates
+```
+
+### Debug Commands
+
+**View logs**:
+```bash
+# Assigner logs
+kubectl logs -n dicer-assigner -l app=dicer-assigner -f
+
+# Server logs (all replicas)
+kubectl logs -n demo-server -l app=demo-server -f
+
+# Specific server replica
+kubectl logs -n demo-server <pod-name> -f
+
+# Client logs
+kubectl logs -n demo-client -l app=demo-client -f
+```
+
+**Exec into pods**:
+```bash
+# Assigner
+kubectl exec -it -n dicer-assigner deploy/dicer-assigner -- bash
+
+# Server
+kubectl exec -it -n demo-server deploy/demo-server -- bash
+
+# Client
+kubectl exec -it -n demo-client deploy/demo-client -- bash
+```
+
+Inside the pod:
+- Service logs: `/service.log`
+- Configuration: `/app/config/`
+- TLS certificates (if enabled): `/etc/dicer/certs/`
+
+**Check ConfigMaps**:
+```bash
+# Server ConfigMap (includes Assigner host + TLS paths)
+kubectl get configmap -n demo-server demo-server-config -o yaml
+
+# Client ConfigMap
+kubectl get configmap -n demo-client demo-client-config -o yaml
+```
+
+## Clean Up
+
+Delete the KIND cluster and all demo resources:
+
+```bash
+dicer/demo/scripts/cleanup.sh
+```
+
+This removes:
+- The `dicer-demo` KIND cluster
+- All deployed pods, services, and ConfigMaps
+- Docker images loaded into KIND
+
+<Note>
+  The cleanup script does **not** delete built binaries or source files.
+</Note>
+
+## Demo Structure
+
+The demo consists of:
+
+**Deployment files** (`dicer/demo/deploy/`):
+- `helm/` - Helm charts for all components
+- `docker/` - Dockerfiles for building container images
+- See `dicer/demo/deploy/helm/README.md` for detailed Helm internals
+
+**Protocol definitions** (`dicer/demo/proto/`):
+- gRPC service definitions for the cache service
+
+**Scripts** (`dicer/demo/scripts/`):
+- `setup.sh` - Complete setup automation
+- `cleanup.sh` - Clean up demo environment
+- `generate-certs.sh` - Generate TLS certificates
+- `install_amd64.sh` - Install prerequisites on Linux amd64
+
+**Source code** (`dicer/demo/src/`):
+- `client/` - Demo client implementation
+- `server/` - Demo server implementation
+- `common/` - Shared utilities
+
+## Architecture Details
+
+### Network Communication
+
+```
+Demo Client                        Demo Server                      Dicer Assigner
+  Port 7777 (info)                   Port 8080 (gRPC)                 Port 24500 (gRPC)
+                                     Port 24510 (Slicelet)            Port 7777 (info)
+                                     Port 7777 (info)
+
+     │                                    │                                 │
+     │  1. Cache requests                 │                                 │
+     ├───────────────────────────────────>│                                 │
+     │     (Get/Put/Delete)               │                                 │
+     │                                    │                                 │
+     │                                    │  2. Register Slicelet           │
+     │                                    ├────────────────────────────────>│
+     │                                    │                                 │
+     │                                    │  3. Watch assignments           │
+     │                                    │<────────────────────────────────┤
+     │                                    │     (streaming)                 │
+     │                                    │                                 │
+     │  4. Watch assignments              │                                 │
+     ├────────────────────────────────────┼────────────────────────────────>│
+     │     (via demo-server Slicelet)     │                                 │
+     │                                    │                                 │
+```
+
+### Port Configuration
+
+| Component | Port | Protocol | Purpose |
+|-----------|------|----------|----------|
+| **Dicer Assigner** |||||
+| | 24500 | gRPC | Assignment watch API (Slicelets subscribe) |
+| | 7777 | HTTP | Info/debug endpoint |
+| **Demo Server** |||||
+| | 8080 | gRPC | Cache service API (Get/Put/Delete) |
+| | 24510 | gRPC | Slicelet API (assignment watch for Clients) |
+| | 7777 | HTTP | Info/debug endpoint |
+| **Demo Client** |||||
+| | 7777 | HTTP | Info/debug endpoint |
+
+### Environment Variables
+
+**Demo Server**:
+- `POD_IP` - Pod's IP address (from `status.podIP`)
+- `POD_UID` - Kubernetes pod UID (from `metadata.uid`)
+- `NAMESPACE` - Namespace name (from `metadata.namespace`)
+- `LOCATION` - JSON with `kubernetes_cluster_uri`
+- `DB_CONF` - JSON configuration from ConfigMap (Assigner host, TLS paths)
+
+**Demo Client**:
+- `LOCATION` - JSON with `kubernetes_cluster_uri`
+- `SLICELET_HOST` - FQDN of demo-server service
+- `DB_CONF` - JSON configuration from ConfigMap (TLS paths)
+
+## Next Steps
+
+- Review the [Helm chart reference](/deployment/helm-charts) to understand configuration options
+- Explore the [production deployment guide](/deployment/production-setup) for real deployments
+- Read the [Core Concepts](/concepts/overview) for deeper concepts
+- Check `dicer/demo/deploy/helm/README.md` in the source for detailed Helm internals
